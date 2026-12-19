@@ -1,0 +1,49 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "topicboard-hub-mcp"
+version = "0.1.0"
+description = "Zero-dependency, zero-open-port multi-machine MCP topic hub over systemd Unix sockets + SSH with per-client SHA-256 token auth, redaction gates, and verified backups."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.9"
+authors = [
+  {name = "harry-water"}
+]
+keywords = ["mcp", "model-context-protocol", "ai-agents", "multi-agent", "sqlite", "ssh", "systemd", "unix-socket", "claude-code", "codex"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Developers",
+  "Operating System :: MacOS",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.9",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Software Development :: Libraries",
+  "Topic :: System :: Distributed Computing",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/harry-water/topicboard-hub-mcp"
+Repository = "https://github.com/harry-water/topicboard-hub-mcp"
+Issues = "https://github.com/harry-water/topicboard-hub-mcp/issues"
+
+[project.scripts]
+topicboard-hub = "topicboard_hub.cli:main"
+topicboard-hub-mcp = "topicboard_hub.bridge:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+topicboard_hub = ["schema.sql"]

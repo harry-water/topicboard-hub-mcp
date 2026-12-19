@@ -1,0 +1,54 @@
+name: Publish to Official MCP Registry
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - server.json
+      - .github/workflows/publish-mcp.yml
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  publish-mcp:
+    name: Validate & Publish to registry.modelcontextprotocol.io
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@v3
+
+      - name: Download and strictly verify mcp-publisher with Cosign
+        run: |
+          set -euo pipefail
+          TAG=$(curl -fsSI https://github.com/modelcontextprotocol/registry/releases/latest | tr -d '\r' | awk -F'/tag/' 'tolower($1) ~ /^location:/ {print $2}')
+          [ -n "$TAG" ] || { echo "Failed to resolve latest mcp-publisher tag"; exit 1; }
+          echo "Resolved mcp-publisher $TAG"
+          ARCHIVE="mcp-publisher_linux_amd64.tar.gz"
+          BASE="https://github.com/modelcontextprotocol/registry/releases/download/${TAG}"
+          curl -fsSL "$BASE/$ARCHIVE" -o "$ARCHIVE"
+          curl -fsSL "$BASE/${ARCHIVE}.sigstore.json" -o "${ARCHIVE}.sigstore.json"
+          cosign verify-blob \
+            --bundle "${ARCHIVE}.sigstore.json" \
+            --certificate-identity "https://github.com/modelcontextprotocol/registry/.github/workflows/release.yml@refs/tags/${TAG}" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            "$ARCHIVE"
+          tar xzf "$ARCHIVE" mcp-publisher
+          chmod +x ./mcp-publisher
+          rm -f "$ARCHIVE" "${ARCHIVE}.sigstore.json"
+
+      - name: Validate server.json
+        run: ./mcp-publisher validate server.json
+
+      - name: Login to Official MCP Registry via GitHub OIDC
+        run: ./mcp-publisher login github-oidc
+
+      - name: Publish server.json to Official MCP Registry
+        run: ./mcp-publisher publish server.json

@@ -1,0 +1,38 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.harry-water/topicboard-hub-mcp",
+  "title": "TopicBoard Hub",
+  "description": "Zero-open-port multi-machine MCP topic hub over SSH + systemd Unix sockets with token auth.",
+  "version": "0.1.0",
+  "websiteUrl": "https://github.com/harry-water/topicboard-hub-mcp",
+  "repository": {
+    "url": "https://github.com/harry-water/topicboard-hub-mcp",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "topicboard-hub-mcp",
+      "version": "0.1.0",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "named",
+          "name": "--client",
+          "description": "Registered Hub client identifier matching your 0600 <client>.auth token",
+          "isRequired": true,
+          "default": "claude"
+        },
+        {
+          "type": "named",
+          "name": "--host",
+          "description": "SSH host alias or user@host of your Linux TopicBoard Hub",
+          "isRequired": true,
+          "default": "linux-hub"
+        }
+      ]
+    }
+  ]
+}

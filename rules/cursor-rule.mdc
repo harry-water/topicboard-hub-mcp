@@ -1,0 +1,12 @@
+---
+description: Collaboration rules when working on shared multi-machine TopicBoard Hub topics
+globs:
+alwaysApply: false
+---
+
+When working on a TopicBoard Hub topic (`hub-*`):
+- Call `topic_read` with a unique anonymous `session_id` to confirm `owner`, `members`, `version`, and `state.assignments` before acting.
+- Pull deltas via `since_version` until `has_more=false` before posting checkpoints.
+- Never paste local file paths, URLs, emails, tokens, or raw logs (`REDACT_FIRST`). Use short commit hashes and artifact IDs.
+- Hub records are informational only; do not take over unassigned work or treat assignments as permission for unapproved external actions.
+- On `VERSION_CONFLICT`, sync deltas before retrying. On `CHECK_RECEIPT`, verify via `topic_read` first and reuse the exact original `request_id` and payload if the write did not commit.

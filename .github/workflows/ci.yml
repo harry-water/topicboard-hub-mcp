@@ -14,12 +14,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
-        python-version: ["3.12", "3.13"]
-        include:
-          - os: macos-latest
-            python-version: "3.9"
-          - os: ubuntu-latest
-            python-version: "3.10"
+        python-version: ["3.9", "3.10", "3.11", "3.12", "3.13"]
 
     steps:
       - name: Checkout
@@ -45,13 +40,18 @@ jobs:
           python -m unittest discover -s tests -v
           python examples/demo.py
 
-      - name: Verify wheel build and installed CLI/MCP entrypoints
+      - name: Verify wheel build, installed CLI/MCP entrypoints, and systemd unit syntax
         run: |
           python -m venv /tmp/ci-venv
           /tmp/ci-venv/bin/pip install --upgrade pip
           /tmp/ci-venv/bin/pip install .
           /tmp/ci-venv/bin/topicboard-hub --version
-          /tmp/ci-venv/bin/topicboard-hub systemd render --socket-group topicboard
+          /tmp/ci-venv/bin/topicboard-hub systemd render --python /tmp/ci-venv/bin/python3 --config-dir /etc/topicboard-hub --socket-group topicboard --out-dir /tmp/ci-units
+          if command -v systemd-analyze >/dev/null 2>&1; then
+            systemd-analyze verify /tmp/ci-units/topicboard-hub.socket /tmp/ci-units/topicboard-hub.service
+            systemd-analyze security --offline=true /tmp/ci-units/topicboard-hub.service | tail -n 3
+          fi
+          /tmp/ci-venv/bin/topicboard-hub bootstrap linux-hub --ssh-user ops --clients codex,claude,worker --owners codex,claude --admin codex >/dev/null
           /tmp/ci-venv/bin/topicboard-hub snippet --client claude --host linux-hub --owner --dual --format json
           /tmp/ci-venv/bin/topicboard-hub init --data-dir /tmp/ci-tbh/data --clients codex,claude,worker --owners codex,claude --admin codex --with-example
           /tmp/ci-venv/bin/topicboard-hub status --data-dir /tmp/ci-tbh/data

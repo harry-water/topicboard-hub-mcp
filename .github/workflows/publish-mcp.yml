@@ -10,6 +10,9 @@ permissions:
   id-token: write
   contents: read
 
+env:
+  MCP_PUBLISHER_VERSION: "v1.8.41"
+
 jobs:
   publish-mcp:
     name: Validate & Publish to registry.modelcontextprotocol.io
@@ -22,12 +25,11 @@ jobs:
       - name: Install cosign
         uses: sigstore/cosign-installer@v3
 
-      - name: Download and strictly verify mcp-publisher with Cosign
+      - name: Download and strictly verify pinned mcp-publisher with Cosign
         run: |
           set -euo pipefail
-          TAG=$(curl -fsSI https://github.com/modelcontextprotocol/registry/releases/latest | tr -d '\r' | awk -F'/tag/' 'tolower($1) ~ /^location:/ {print $2}')
-          [ -n "$TAG" ] || { echo "Failed to resolve latest mcp-publisher tag"; exit 1; }
-          echo "Resolved mcp-publisher $TAG"
+          TAG="${MCP_PUBLISHER_VERSION}"
+          echo "Using pinned mcp-publisher $TAG"
           ARCHIVE="mcp-publisher_linux_amd64.tar.gz"
           BASE="https://github.com/modelcontextprotocol/registry/releases/download/${TAG}"
           curl -fsSL "$BASE/$ARCHIVE" -o "$ARCHIVE"

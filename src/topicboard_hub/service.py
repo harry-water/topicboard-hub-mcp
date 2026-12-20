@@ -40,21 +40,14 @@ from topicboard_hub.policy import (
     matches_remote_topic,
     redact_payload,
     sha256_file,
+    unique_pairs,
     validate,
 )
 from topicboard_hub.storage import Store, append_event, authorize, fingerprint
 
 MAX_REQUEST_BYTES = 16384
 EXPORT_CHUNK_BYTES = 262144
-
-
-def unique_pairs(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
-    out: Dict[str, Any] = {}
-    for key, value in pairs:
-        if key in out:
-            raise ValueError("duplicate field")
-        out[key] = value
-    return out
+MAX_PREV_SNAPSHOT_BYTES = 8 * 1024 * 1024  # Skip per-write full copy above 8 MiB to prevent timeout coupling
 
 
 class HubStore(Store):
@@ -495,7 +488,11 @@ class HubService:
 
         # Run cheap read-only preflight before copying the database so rejected writes
         # and exact replays never waste CPU/IO or risk clobbering previous.sqlite3.
-        needs_snapshot = self.store.precheck_mutation(client, tool, args)
+        # Bound per-write snapshots to MAX_PREV_SNAPSHOT_BYTES to avoid timeout coupling on large DBs.
+        needs_snapshot = (
+            self.store.precheck_mutation(client, tool, args)
+            and self.store.path.stat().st_size <= MAX_PREV_SNAPSHOT_BYTES
+        )
         tmp_prev = snapshot_db(self.store, "previous.tmp", verify_quick=False) if needs_snapshot else None
         committed = False
         replaced = False

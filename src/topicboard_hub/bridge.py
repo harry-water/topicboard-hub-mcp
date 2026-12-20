@@ -18,6 +18,7 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -34,6 +35,7 @@ from topicboard_hub.policy import (
     matches_remote_topic,
     read_token_file,
     tools_for_client,
+    unique_pairs,
     validate,
 )
 from topicboard_hub.relay import MAX_RESPONSE_BYTES, relay_once
@@ -57,21 +59,17 @@ def dump_json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
 
 
-def unique_pairs(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
-    out: Dict[str, Any] = {}
-    for key, value in pairs:
-        if key in out:
-            raise ValueError("duplicate field")
-        out[key] = value
-    return out
-
-
 class LinkError(Exception):
     pass
 
 
 def classify_ssh_error(stderr_lower: str) -> str:
     for pattern, label in (
+        (r"relay_socket_missing", "RELAY_SOCKET_MISSING"),
+        (r"relay_socket_permission", "RELAY_SOCKET_PERMISSION"),
+        (r"relay_socket_refused", "RELAY_SOCKET_REFUSED"),
+        (r"relay_socket_timeout", "RELAY_SOCKET_TIMEOUT"),
+        (r"relay_bad_frame", "RELAY_BAD_FRAME"),
         (r"host key|identification has changed", "HOST_KEY"),
         (r"operation not permitted|permission denied:|not allowed", "POLICY"),
         (r"permission denied|authentication", "AUTH"),
@@ -124,6 +122,8 @@ class SSHTransport(HubTransport):
         ssh_bin: str = "/usr/bin/ssh",
         connect_timeout: int = 6,
         io_timeout: int = 12,
+        multiplex: bool = True,
+        control_persist: int = 60,
         runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
     ) -> None:
         self.host = check_ssh_host(host, field="host")
@@ -133,7 +133,34 @@ class SSHTransport(HubTransport):
         self.ssh_bin = ssh_bin
         self.connect_timeout = connect_timeout
         self.io_timeout = io_timeout
+        self.multiplex = multiplex
+        self.control_persist = control_persist
         self._run = runner
+
+    def _control_args(self) -> List[str]:
+        if not self.multiplex:
+            return []
+        # Use /tmp (short path) so ControlPath stays well below macOS's 104-byte AF_UNIX limit after %C expansion.
+        base_tmp = Path("/tmp") if Path("/tmp").is_dir() else Path(tempfile.gettempdir())
+        ctrl_dir = base_tmp / f"tbh-ssh-{os.getuid()}"
+        try:
+            ctrl_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            st = ctrl_dir.stat()
+            if ctrl_dir.is_symlink() or st.st_uid != os.getuid() or (st.st_mode & 0o077) != 0:
+                return []
+        except OSError:
+            return []
+        ctrl_path = str(ctrl_dir / "%C")
+        if len(ctrl_path) > 60:
+            return []
+        return [
+            "-o",
+            "ControlMaster=auto",
+            "-o",
+            f"ControlPersist={self.control_persist}",
+            "-o",
+            f"ControlPath={ctrl_path}",
+        ]
 
     def _choose_host(self) -> str:
         if not self.fallback_host or not self.probe_cmd:
@@ -162,6 +189,7 @@ class SSHTransport(HubTransport):
             "ServerAliveInterval=4",
             "-o",
             "ServerAliveCountMax=1",
+            *self._control_args(),
             "--",
             target,
             self.remote_cmd,
@@ -475,11 +503,16 @@ def build_hub_client_from_args(args: argparse.Namespace, *, allow_admin: bool = 
     else:
         check(bool(args.host), "BAD_CONFIG", field="host", hint="Pass --host <ssh-host> or --socket <unix-sock>")
         probe = shlex.split(args.probe_cmd) if args.probe_cmd else None
+        multiplex = not (
+            getattr(args, "no_ssh_multiplex", False)
+            or os.environ.get("TOPICBOARD_HUB_NO_SSH_MULTIPLEX", "").strip().lower() in ("1", "true", "yes")
+        )
         transport = SSHTransport(
             args.host,
             fallback_host=args.fallback_host,
             probe_cmd=probe,
             remote_cmd=args.remote_cmd,
+            multiplex=multiplex,
         )
 
     legacy = tuple(p.strip() for p in (args.legacy_topics or "").split(",") if p.strip())
@@ -551,6 +584,11 @@ def add_transport_args(parser: argparse.ArgumentParser) -> None:
         "--expected-host",
         default=os.environ.get("TOPICBOARD_HUB_EXPECTED_HOST"),
         help="Optional expected Hub host_label to verify in responses",
+    )
+    parser.add_argument(
+        "--no-ssh-multiplex",
+        action="store_true",
+        help="Disable OpenSSH ControlMaster/ControlPersist connection reuse",
     )
 
 

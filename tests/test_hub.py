@@ -27,6 +27,7 @@ from topicboard_hub.bridge import (
     HubClient,
     SSHTransport,
     UnixSocketTransport,
+    classify_ssh_error,
     serve_mcp,
 )
 from topicboard_hub.config import (
@@ -38,10 +39,10 @@ from topicboard_hub.config import (
     write_secret_file,
 )
 from topicboard_hub.policy import Problem, sha256_file
-from topicboard_hub.relay import relay_once
+from topicboard_hub.relay import classify_relay_oserror, relay_once
 from topicboard_hub.service import HubService, HubStore, serve_socket
 from topicboard_hub.storage import Store
-from topicboard_hub.systemd import SystemdSpec, render_units
+from topicboard_hub.systemd import SystemdSpec, render_authorized_keys_line, render_units
 
 
 def _make_hub(
@@ -637,6 +638,76 @@ class SocketRelayMCPAndBackupTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             relay_once(str(self.sock_path), b"no-newline")
 
+        # Machine-readable relay error classification
+        self.assertEqual(classify_relay_oserror(FileNotFoundError("no sock")), "RELAY_SOCKET_MISSING")
+        self.assertEqual(classify_relay_oserror(PermissionError("denied")), "RELAY_SOCKET_PERMISSION")
+        self.assertEqual(classify_relay_oserror(ConnectionRefusedError("refused")), "RELAY_SOCKET_REFUSED")
+        self.assertEqual(classify_relay_oserror(socket.timeout("slow")), "RELAY_SOCKET_TIMEOUT")
+        self.assertEqual(classify_ssh_error("relay_socket_permission socket=/run/x"), "RELAY_SOCKET_PERMISSION")
+        self.assertEqual(classify_ssh_error("relay_socket_missing socket=/run/x"), "RELAY_SOCKET_MISSING")
+
+        # Human read-only board viewer (`topicboard-hub view`) over Unix socket (stdout + 0400 export)
+        cx = self._client("codex")
+        self.assertTrue(
+            cx.call(
+                "topic_create",
+                {
+                    "topic_id": "hub-view-test",
+                    "session_id": "cx-1",
+                    "request_id": "cx-view-1",
+                    "title": "Human View Topic",
+                    "goal": "Render board cleanly for humans.",
+                    "scope": "Read-only test.",
+                    "members": "codex,claude",
+                    "template": "project",
+                    "mode": "parallel",
+                    "summary": "Brief for human view.",
+                    "evidence": "unit-test",
+                    "next_step": "Run view.",
+                    "reference": "view-v1",
+                },
+            )["ok"]
+        )
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", buf):
+            cli_mod.main(
+                [
+                    "view",
+                    "--client",
+                    "codex",
+                    "--socket",
+                    str(self.sock_path),
+                    "--token-file",
+                    str(self.token_files["codex"]),
+                    "--log",
+                ]
+            )
+        rendered_md = buf.getvalue()
+        self.assertIn("Human View Topic", rendered_md)
+        self.assertIn("Checkpoint Log", rendered_md)
+
+        export_dir = self.tmp / "exported-view"
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", buf):
+            cli_mod.main(
+                [
+                    "view",
+                    "--client",
+                    "codex",
+                    "--socket",
+                    str(self.sock_path),
+                    "--token-file",
+                    str(self.token_files["codex"]),
+                    "--out-dir",
+                    str(export_dir),
+                ]
+            )
+        exp_out = json.loads(buf.getvalue())
+        self.assertTrue(exp_out["ok"])
+        self.assertEqual(exp_out["exported"], 1)
+        self.assertEqual(os.stat(export_dir / "INDEX.md").st_mode & 0o777, 0o400)
+        self.assertEqual(os.stat(export_dir / "hub-view-test.md").st_mode & 0o777, 0o400)
+
         # Loose token permissions (0644) rejected by HubClient
         loose = self.tok_dir / "loose.auth"
         loose.write_text(self.tokens["codex"], encoding="utf-8")
@@ -926,8 +997,23 @@ class SSHTransportAndCLITests(unittest.TestCase):
         self.assertTrue(res["ok"])
         self.assertEqual(len(calls), 2)
         self.assertIn("--", calls[0])
+        self.assertIn("ControlMaster=auto", calls[0])
         self.assertIn("hub-lan", calls[0])
         self.assertIn("hub-tail", calls[1])
+
+        # Disabling SSH multiplexing omits ControlMaster flags
+        nomux_calls = []
+
+        def fake_nomux(cmd, **kwargs):
+            nomux_calls.append(cmd)
+            reply = json.dumps(
+                {"ok": True, "client": "codex", "service": "topicboard-hub", "host": "hub", "topics": []}
+            ).encode("utf-8") + b"\n"
+            return subprocess.CompletedProcess(cmd, 0, reply, b"")
+
+        tr_nm = SSHTransport("hub-lan", multiplex=False, runner=fake_nomux)
+        self.assertTrue(HubClient("codex", self.tok, tr_nm).call("topic_list", {})["ok"])
+        self.assertNotIn("ControlMaster=auto", nomux_calls[0])
 
         # Option-shaped host injection rejected
         with self.assertRaises(Problem) as ctx:
@@ -998,7 +1084,14 @@ class SSHTransportAndCLITests(unittest.TestCase):
         sock_body = units["topicboard-hub.socket"]
         for expected in (
             "DynamicUser=yes",
+            "PrivateNetwork=yes",
+            "IPAddressDeny=any",
             "RestrictAddressFamilies=AF_UNIX",
+            "SystemCallFilter=@system-service",
+            "SystemCallArchitectures=native",
+            "RestrictNamespaces=yes",
+            "ProtectProc=invisible",
+            "MemoryDenyWriteExecute=yes",
             "ProtectSystem=strict",
             "ProtectHome=yes",
             "MemoryMax=128M",
@@ -1011,6 +1104,31 @@ class SSHTransportAndCLITests(unittest.TestCase):
         self.assertIn("SocketGroup=devs", sock_body)
         self.assertIn("DirectoryMode=0755", sock_body)
         self.assertIn("ListenStream=/run/topicboard-hub/hub.sock", sock_body)
+
+        auth_line = render_authorized_keys_line()
+        self.assertTrue(auth_line.startswith('restrict,command="'))
+        self.assertIn("topicboard-hub relay", auth_line)
+
+        # Bootstrap dry-run plan smoke
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", buf):
+            cli_mod.main(
+                [
+                    "bootstrap",
+                    "linux-hub",
+                    "--ssh-user",
+                    "ops",
+                    "--clients",
+                    "codex,claude,worker",
+                    "--owners",
+                    "codex,claude",
+                    "--admin",
+                    "codex",
+                ]
+            )
+        boot = json.loads(buf.getvalue())
+        self.assertTrue(boot["ok"])
+        self.assertIn('restrict,command="', boot["step_5_optional_forced_command_authorized_keys"])
 
         # Config-dir mode (split /etc/topicboard-hub + auto-init data_dir)
         cfg_dir = self.tmp / "etc-hub"

@@ -6,7 +6,7 @@ import os
 import re
 import unicodedata
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from topicboard_hub import __version__
 
@@ -52,6 +52,16 @@ _COMMON_SECRET_PATTERNS = (
 )
 _REDACT_STRICT_RE = re.compile(r"(?i)(?:[a-z][a-z0-9+.-]*://|" + _COMMON_SECRET_PATTERNS + r")")
 _REDACT_RELAXED_RE = re.compile(r"(?i)(?:(?:file|ssh|s3)://|" + _COMMON_SECRET_PATTERNS + r")")
+
+
+def unique_pairs(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+    """JSON object_pairs_hook that rejects duplicate keys."""
+    out: Dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError("duplicate field")
+        out[key] = value
+    return out
 
 
 class Problem(Exception):

@@ -39,12 +39,13 @@ from topicboard_hub.policy import (
     Problem,
     check,
     check_client_name,
+    check_ssh_host,
     private_dir,
 )
 from topicboard_hub.relay import DEFAULT_SOCKET, main as relay_main
 from topicboard_hub.service import HubStore, run_daemon
 from topicboard_hub.storage import verify_integrity
-from topicboard_hub.systemd import SystemdSpec, install_units, render_units
+from topicboard_hub.systemd import SystemdSpec, install_units, render_authorized_keys_line, render_units
 
 
 def _emit(payload: Dict[str, Any]) -> None:
@@ -312,6 +313,9 @@ def cmd_systemd(args: argparse.Namespace) -> int:
                 print(f"# === {name} ===")
                 print(body.rstrip())
                 print()
+            relay_bin = str(Path(spec.python_bin or sys.executable).parent / "topicboard-hub") + " relay"
+            print("# === Recommended SSH authorized_keys entry (disables shell & port-forwarding) ===")
+            print("# " + render_authorized_keys_line(relay_bin, socket_path=spec.socket_path))
         return 0
 
     result = install_units(
@@ -409,6 +413,170 @@ def cmd_verify_backup(args: argparse.Namespace) -> int:
     return 0
 
 
+def _format_topic_markdown(info: Dict[str, Any], events: Optional[List[Dict[str, Any]]] = None) -> str:
+    topic = info["topic"]
+    st = info["state"]
+    status = "Closed" if topic["closed"] else "Active"
+    members = ", ".join(f"`{m}`" for m in info.get("members", []))
+    lines = [
+        f"# {topic['title']} (`{topic['topic_id']}`)",
+        "",
+        f"v{info['version']} · {topic['template']} · {topic['mode']} · {status} · Owner: `{topic['owner']}` · Members: {members}",
+        "",
+        f"**Goal:** {topic['goal']}",
+        f"**Scope:** {topic['scope']}",
+        "",
+        "## Assignments",
+    ]
+    if st.get("assignments"):
+        for sub, who in st["assignments"].items():
+            lines.append(f"- `{sub}` → `{who}`")
+    else:
+        lines.append("- None")
+
+    lines += ["", "## Verified Facts & Decisions"]
+    found_facts = False
+    for sec in ("verified", "decisions"):
+        for sub, entry in st.get(sec, {}).items():
+            found_facts = True
+            lines.append(f"- v{entry['version']} `{entry['client']}` `{sub}` — {entry['summary']} ({entry['evidence']})")
+    if not found_facts:
+        lines.append("- None yet")
+
+    lines += ["", "## Open Blockers & Conflicts"]
+    found_open = False
+    for sub, entry in st.get("blockers", {}).items():
+        found_open = True
+        lines.append(f"- Blocker `{sub}` — {entry['summary']}")
+    for sub, grp in st.get("conflicts", {}).items():
+        found_open = True
+        lines.append(f"- Conflict `{sub}` — " + " / ".join(f"v{g['version']} {g['client']}" for g in grp))
+    if not found_open:
+        lines.append("- None")
+
+    if events is not None:
+        lines += ["", "## Checkpoint Log"]
+        for ev in events:
+            lines.append(
+                f"- **v{ev['version']}** `{ev['created']}` `{ev['client']}` `{ev['kind']}` `{ev['subject']}` — {ev['summary']} *(evidence: {ev['evidence']})*"
+            )
+    return "\n".join(lines) + "\n"
+
+
+def cmd_view(args: argparse.Namespace) -> int:
+    hub = build_hub_client_from_args(args)
+    listed = hub.query("topic_list", {"include_closed": bool(args.include_closed)})
+    check(listed.get("ok"), listed.get("error", "HUB_UNAVAILABLE"))
+    topics = listed.get("topics", [])
+    if args.topic:
+        topics = [t for t in topics if t["topic_id"] == args.topic]
+        check(len(topics) == 1, "NOT_FOUND", topic_id=args.topic)
+
+    out_dir = Path(args.out_dir).expanduser().resolve() if args.out_dir else None
+    if out_dir is not None:
+        private_dir(out_dir, create=True)
+
+    if not topics:
+        print(f"# TopicBoard Hub ({listed.get('host', 'hub')})\n\nNo visible topics.")
+        return 0
+
+    rendered_blocks: List[str] = []
+    index_lines = [f"# TopicBoard Hub ({listed.get('host', 'hub')})", ""]
+    for row in topics:
+        tid = row["topic_id"]
+        info = hub.query("topic_read", {"topic_id": tid, "session_id": "human-view"})
+        check(info.get("ok"), info.get("error", "HUB_UNAVAILABLE"))
+        full_events: Optional[List[Dict[str, Any]]] = None
+        if args.log or out_dir is not None:
+            full_events = []
+            cursor = 0
+            while True:
+                page = hub.query("topic_read", {"topic_id": tid, "session_id": "human-view", "since_version": cursor, "limit": 20})
+                check(page.get("ok"), page.get("error", "HUB_UNAVAILABLE"))
+                full_events.extend(page["events"])
+                cursor = int(page["next_since_version"])
+                if not page["has_more"]:
+                    break
+        md = _format_topic_markdown(info, full_events if args.log else None)
+        rendered_blocks.append(md)
+        state_tag = "Closed" if row["closed"] else row["mode"]
+        index_lines.append(f"- [{row['title']}]({tid}.md) (`{tid}` · {state_tag} · v{row['version']} · owner `{row['owner']}`)")
+        if out_dir is not None:
+            target = out_dir / f"{tid}.md"
+            if target.exists():
+                os.chmod(target, 0o600)
+            target.write_text(_format_topic_markdown(info, full_events), encoding="utf-8")
+            os.chmod(target, 0o400)
+
+    if out_dir is not None:
+        idx = out_dir / "INDEX.md"
+        if idx.exists():
+            os.chmod(idx, 0o600)
+        idx.write_text("\n".join(index_lines) + "\n", encoding="utf-8")
+        os.chmod(idx, 0o400)
+        _emit({"ok": True, "host": listed.get("host", "hub"), "exported": len(topics), "out_dir": str(out_dir)})
+        return 0
+
+    print("\n---\n\n".join(rendered_blocks).rstrip())
+    return 0
+
+
+def cmd_bootstrap(args: argparse.Namespace) -> int:
+    """Print or run a guided, auditable remote Linux Hub bootstrap plan."""
+    host = check_ssh_host(args.host, field="host")
+    clients = parse_clients(args.clients, field="clients")
+    owners = parse_clients(args.owners, field="owners") if args.owners else (clients[0],)
+    admin = args.admin or owners[0]
+    venv_dir = args.venv_dir
+    cfg_dir = args.config_dir
+    socket_group = args.socket_group
+    ssh_user = args.ssh_user
+    tbh_bin = f"{venv_dir}/bin/topicboard-hub"
+    py_bin = f"{venv_dir}/bin/python3"
+
+    remote_commands = [
+        f"sudo python3 -m venv {shlex.quote(venv_dir)}",
+        f"sudo {shlex.quote(venv_dir + '/bin/pip')} install --upgrade topicboard-hub-mcp",
+        f"sudo ln -sf {shlex.quote(tbh_bin)} /usr/local/bin/topicboard-hub",
+        (
+            f"sudo {shlex.quote(tbh_bin)} init --config-dir {shlex.quote(cfg_dir)} "
+            f"--clients {shlex.quote(','.join(clients))} --owners {shlex.quote(','.join(owners))} "
+            f"--admin {shlex.quote(admin)} --topic-prefix {shlex.quote(args.topic_prefix)} "
+            f"--redaction {shlex.quote(args.redaction)}"
+        ),
+        f"sudo groupadd -f {shlex.quote(socket_group)}",
+        f"sudo usermod -aG {shlex.quote(socket_group)} {shlex.quote(ssh_user)}",
+        (
+            f"sudo {shlex.quote(tbh_bin)} systemd install --python {shlex.quote(py_bin)} "
+            f"--config-dir {shlex.quote(cfg_dir)} --socket-group {shlex.quote(socket_group)}"
+        ),
+    ]
+    auth_line = render_authorized_keys_line(f"{tbh_bin} relay", socket_path=args.socket)
+    local_tok_dir = str(Path(args.token_dir).expanduser())
+    copy_steps = [
+        f"mkdir -p -m 700 {shlex.quote(local_tok_dir)}",
+        *[
+            f"ssh -t -- {shlex.quote(host)} 'sudo cat {cfg_dir}/issued-tokens/{c}.auth' > {shlex.quote(local_tok_dir + '/' + c + '.auth')} && chmod 600 {shlex.quote(local_tok_dir + '/' + c + '.auth')}"
+            for c in clients
+        ],
+    ]
+    cleanup_cmd = f"ssh -t -- {shlex.quote(host)} 'sudo rm -rf {cfg_dir}/issued-tokens'"
+
+    plan = {
+        "ok": True,
+        "host": host,
+        "dry_run": True,
+        "step_1_trust_host_key": f"ssh -- {shlex.quote(host)} true",
+        "step_2_remote_install_commands": remote_commands,
+        "step_3_fetch_client_tokens": copy_steps,
+        "step_4_remove_server_tokens": cleanup_cmd,
+        "step_5_optional_forced_command_authorized_keys": auth_line,
+        "step_6_generate_mcp_snippet": f"topicboard-hub snippet --client {clients[0]} --host {host} --owner --format json",
+    }
+    _emit(plan)
+    return 0
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     data_dir = Path(args.data_dir or os.environ.get("TOPICBOARD_HUB_DATA_DIR") or default_hub_data_dir()).expanduser().resolve()
     cfg = load_hub_config(data_dir)
@@ -461,7 +629,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--legacy-topics", default="", help="Optional comma-separated extra topic IDs allowed on this hub")
     p_init.add_argument("--service-name", default=SERVICE_NAME, help=f"Service identifier (default: '{SERVICE_NAME}')")
     p_init.add_argument("--host-label", help="Human-readable Hub host label returned in responses")
-    p_init.add_argument("--redaction", choices=list(REDACTION_POLICIES), default="strict", help="Server redaction policy (default: strict)")
+    p_init.add_argument("--redaction", choices=list(REDACTION_POLICIES), default="relaxed", help="Best-effort redaction guardrail (default: relaxed)")
     p_init.add_argument("--lang", choices=list(LANGUAGES), default="en", help="Rendered Markdown view language")
     p_init.add_argument("--tz", choices=["local", "utc"], default="local", help="Timestamp timezone")
     p_init.add_argument("--with-example", action="store_true", help="Create a starter welcome topic")
@@ -499,7 +667,7 @@ def build_parser() -> argparse.ArgumentParser:
     # relay
     p_relay = sub.add_parser("relay", help="Forward one stdin JSON request to the Hub AF_UNIX socket (SSH target)")
     p_relay.add_argument("--socket", default=os.environ.get("TOPICBOARD_HUB_SOCKET", DEFAULT_SOCKET))
-    p_relay.add_argument("--timeout", type=float, default=5.0)
+    p_relay.add_argument("--timeout", type=float, default=10.0)
     p_relay.set_defaults(func=lambda a: (relay_main(["--socket", a.socket, "--timeout", str(a.timeout)]), 0)[1])
 
     # systemd
@@ -567,6 +735,31 @@ def build_parser() -> argparse.ArgumentParser:
     p_v.add_argument("--legacy-topics", default="")
     p_v.add_argument("--nonmember-check", help="Optional client ID to verify non-member denial")
     p_v.set_defaults(func=cmd_verify_backup)
+
+    # view
+    p_view = sub.add_parser("view", help="Render a human-readable read-only view of remote Hub topics over SSH/socket")
+    add_transport_args(p_view)
+    p_view.add_argument("--topic", help="Show only one specific topic ID")
+    p_view.add_argument("--include-closed", action="store_true", help="Include closed topics")
+    p_view.add_argument("--log", action="store_true", help="Include full checkpoint history")
+    p_view.add_argument("--out-dir", help="Export 0400 read-only Markdown snapshots (INDEX.md + <topic>.md) to a local folder")
+    p_view.set_defaults(func=cmd_view)
+
+    # bootstrap
+    p_boot = sub.add_parser("bootstrap", help="Generate a step-by-step hardened Linux Hub bootstrap plan and authorized_keys line")
+    p_boot.add_argument("host", help="SSH host alias or user@host of the target Linux Hub")
+    p_boot.add_argument("--ssh-user", required=True, help="Remote Linux SSH username to add to SocketGroup")
+    p_boot.add_argument("--clients", default=",".join(DEFAULT_CLIENTS), help="Comma-separated clients")
+    p_boot.add_argument("--owners", help="Comma-separated owner clients")
+    p_boot.add_argument("--admin", help="Hub admin client")
+    p_boot.add_argument("--topic-prefix", default="hub-")
+    p_boot.add_argument("--redaction", choices=list(REDACTION_POLICIES), default="relaxed")
+    p_boot.add_argument("--venv-dir", default="/opt/topicboard-hub/venv")
+    p_boot.add_argument("--config-dir", default="/etc/topicboard-hub")
+    p_boot.add_argument("--socket", default=DEFAULT_SOCKET)
+    p_boot.add_argument("--socket-group", default="topicboard")
+    p_boot.add_argument("--token-dir", default=str(default_token_dir()))
+    p_boot.set_defaults(func=cmd_bootstrap)
 
     # status
     p_st = sub.add_parser("status", help="Inspect Hub configuration, integrity, and topics")

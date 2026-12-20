@@ -1,7 +1,9 @@
 """Hardened systemd .service and .socket unit generator for Linux Hub hosts.
 
-Supports Debian, Ubuntu, Arch, Fedora, and NixOS (zero open TCP/UDP ports, DynamicUser=yes,
-AF_UNIX-only socket activation, ProtectSystem=strict, MemoryMax=128M, CPUQuota=25%).
+Supports Debian, Ubuntu, Arch, and Fedora (on NixOS, render units and declare them in
+configuration.nix or pass --unit-dir /usr/local/lib/systemd/system). Zero open TCP/UDP
+ports, DynamicUser=yes, PrivateNetwork=yes, AF_UNIX-only socket activation, seccomp
+SystemCallFilter=@system-service, ProtectSystem=strict, MemoryMax=128M, CPUQuota=25%.
 """
 from __future__ import annotations
 
@@ -36,6 +38,17 @@ class SystemdSpec:
     memory_max: str = "128M"
     cpu_quota: str = "25%"
     tasks_max: int = 12
+
+
+def render_authorized_keys_line(
+    relay_cmd: str = "/opt/topicboard-hub/venv/bin/topicboard-hub relay",
+    *,
+    socket_path: str = "/run/topicboard-hub/hub.sock",
+    pubkey: str = "<paste-client-ssh-ed25519-public-key>",
+) -> str:
+    """Return a forced-command authorized_keys line that disables shell/port-forwarding on the relay user."""
+    cmd = f"{relay_cmd} --socket {shlex.quote(socket_path)}"
+    return f'restrict,command="{cmd}" {pubkey}'
 
 
 def render_units(spec: SystemdSpec) -> Dict[str, str]:
@@ -90,11 +103,26 @@ def render_units(spec: SystemdSpec) -> Dict[str, str]:
             "NoNewPrivileges=yes",
             "PrivateTmp=yes",
             "PrivateDevices=yes",
+            "PrivateNetwork=yes",
+            "IPAddressDeny=any",
             "ProtectSystem=strict",
             "ProtectHome=yes",
             "ProtectKernelTunables=yes",
+            "ProtectKernelModules=yes",
+            "ProtectKernelLogs=yes",
             "ProtectControlGroups=yes",
+            "ProtectClock=yes",
+            "ProtectHostname=yes",
+            "ProtectProc=invisible",
+            "ProcSubset=pid",
             "RestrictAddressFamilies=AF_UNIX",
+            "RestrictNamespaces=yes",
+            "RestrictRealtime=yes",
+            "RestrictSUIDSGID=yes",
+            "LockPersonality=yes",
+            "MemoryDenyWriteExecute=yes",
+            "SystemCallFilter=@system-service",
+            "SystemCallArchitectures=native",
             "CapabilityBoundingSet=",
             f"CPUQuota={spec.cpu_quota}",
             "Nice=10",
@@ -145,8 +173,8 @@ def install_units(
     created: List[Path] = []
     sock_name = f"{spec.service_name}.socket"
     svc_name = f"{spec.service_name}.service"
+    old_umask = os.umask(0o022)
     try:
-        os.umask(0o022)
         for path, body in targets:
             path.parent.mkdir(parents=True, exist_ok=True)
             with path.open("x", encoding="utf-8") as fh:
@@ -163,7 +191,9 @@ def install_units(
                 probe.connect(spec.socket_path)
                 # Send a valid 64-hex nonexistent token so preflight exercises clients.json loading too.
                 probe.sendall(b'{"auth":"' + b"0" * 64 + b'","tool":"topic_list","args":{}}\n')
-                reply = json.loads(probe.recv(2048).decode("utf-8"))
+                with probe.makefile("rb") as fh:
+                    raw = fh.readline(4096)
+                reply = json.loads(raw.decode("utf-8"))
                 check(reply.get("error") == "DENIED", "AUTH_PREFLIGHT_FAILED")
         return {
             "ok": True,
@@ -179,3 +209,5 @@ def install_units(
                 p.unlink()
         subprocess.run([systemctl_bin, "daemon-reload"], check=False)
         raise
+    finally:
+        os.umask(old_umask)

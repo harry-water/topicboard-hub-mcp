@@ -22,15 +22,31 @@
           "type": "named",
           "name": "--client",
           "description": "Registered Hub client identifier matching your 0600 <client>.auth token",
-          "isRequired": true,
-          "default": "claude"
+          "isRequired": true
         },
         {
           "type": "named",
           "name": "--host",
-          "description": "SSH host alias or user@host of your Linux TopicBoard Hub",
-          "isRequired": true,
-          "default": "linux-hub"
+          "description": "SSH host alias or user@host of your Linux TopicBoard Hub (omit if using --socket)",
+          "isRequired": false
+        },
+        {
+          "type": "named",
+          "name": "--fallback-host",
+          "description": "Optional fallback SSH host (e.g. Tailscale alias) for read-only fallback or --probe-cmd",
+          "isRequired": false
+        },
+        {
+          "type": "named",
+          "name": "--dual",
+          "description": "Bridge local topicboard SQLite topics alongside remote hub-* topics",
+          "isRequired": false
+        },
+        {
+          "type": "named",
+          "name": "--socket",
+          "description": "Direct local AF_UNIX socket path for agents running on the Linux Hub itself",
+          "isRequired": false
         }
       ]
     }

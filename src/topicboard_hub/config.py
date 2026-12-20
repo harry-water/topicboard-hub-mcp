@@ -122,7 +122,7 @@ class HubConfig:
     admin: str = "codex"
     topic_prefix: str = "hub-"
     legacy_topics: Tuple[str, ...] = ()
-    redaction: str = "strict"
+    redaction: str = "relaxed"
     lang: str = "en"
     tz: str = "local"
 
@@ -204,7 +204,7 @@ def load_hub_config(data_dir: Path, *, config_path: Optional[Path] = None) -> Hu
         admin=admin,
         topic_prefix=str(obj.get("topic_prefix", "hub-")),
         legacy_topics=tuple(str(x).strip() for x in raw_legacy if str(x).strip()),
-        redaction=str(obj.get("redaction", "strict")).strip().lower(),
+        redaction=str(obj.get("redaction", "relaxed")).strip().lower(),
         lang=str(obj.get("lang", "en")).strip().lower(),
         tz=str(obj.get("tz", "local")).strip().lower(),
     )

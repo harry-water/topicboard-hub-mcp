@@ -325,6 +325,16 @@ class Store:
             self.c.executescript((BASE / "schema.sql").read_text(encoding="utf-8"))
             os.chmod(self.path, 0o600)
         check(self.c.execute("PRAGMA user_version").fetchone()[0] == 1, "SCHEMA_MISMATCH")
+        tables = {
+            row[0]
+            for row in self.c.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        check(
+            {"topics", "branches", "events", "feed", "assignments", "client_cursors"} <= tables,
+            "SCHEMA_MISMATCH",
+        )
         self.c.execute("PRAGMA synchronous=FULL")
 
     def close(self) -> None:

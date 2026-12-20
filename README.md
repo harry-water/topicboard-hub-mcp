@@ -15,24 +15,25 @@
 If you run **Claude Code**, **Codex CLI**, **Cursor**, **Antigravity**, or **WorkBuddy** across multiple devices (for example, a MacBook plus one or more Linux dev boxes), most multi-machine agent hubs force you to expose HTTP/SSE ports, manage TLS/OAuth, and deploy Docker + Redis + Postgres.
 
 **TopicBoard Hub** takes the opposite route:
-- **Zero open TCP/UDP ports**: the Linux hub listens **only** on a local `AF_UNIX` socket activated by `systemd` under `DynamicUser=yes` and `RestrictAddressFamilies=AF_UNIX`.
-- **Reuses your existing trusted SSH**: clients invoke a tiny 50-line stdin/stdout Unix-socket relay over hardened OpenSSH (`BatchMode=yes`, `ClearAllForwardings=yes`, `StrictHostKeyChecking=yes`) with optional LAN → Tailscale fallback.
-- **Real multi-client isolation & guardrails**: per-client 64-hex tokens (constant-time SHA-256 verification), multi-owner topic leadership, strict assignment isolation, server-side secret/path redaction (`REDACT_FIRST`), atomic pre-mutation recovery snapshots (`previous.sqlite3`), and chunked SHA-256 off-host backups with offline restore verification.
+- **Zero open TCP/UDP ports**: the Linux hub listens **only** on a local `AF_UNIX` socket activated by `systemd` under `DynamicUser=yes`, `PrivateNetwork=yes`, `IPAddressDeny=any`, and `SystemCallFilter=@system-service`.
+- **Reuses your existing trusted SSH**: clients invoke a minimal stdin/stdout Unix-socket relay over hardened OpenSSH (`BatchMode=yes`, `ClearAllForwardings=yes`, `StrictHostKeyChecking=yes`, with `ControlMaster`/`ControlPersist` multiplexing for ~20ms repeat calls) and optional LAN → Tailscale fallback. Lock down the relay SSH key server-side with `authorized_keys` `restrict,command="... topicboard-hub relay"`.
+- **Real cross-machine isolation & guardrails**: per-client 64-hex SHA-256 tokens, OS-level database isolation (`DynamicUser=yes`), multi-owner topic leadership, strict assignment guardrails, best-effort redaction (`REDACT_FIRST`, defaults to `relaxed`), human-readable `topicboard-hub view`, and chunked SHA-256 off-host backups with offline restore verification.
 
 ---
 
 ## Why TopicBoard Hub?
 
-| Capability | Shared Git / Markdown Repo | HTTP/SSE Multi-Agent Server | Local [`topicboard-mcp`](https://github.com/harry-water/topicboard-mcp) | **TopicBoard Hub** |
-| :--- | :---: | :---: | :---: | :---: |
-| Zero third-party dependencies (Python stdlib + SQLite) | N/A | No | Yes | **Yes** |
-| Multi-machine collaboration (Mac + Linux + Tailscale) | Merge conflicts | Yes | Single host | **Yes (over trusted SSH)** |
-| Zero open TCP/UDP ports / no TLS or OAuth server | Yes | No | Yes | **Yes (`AF_UNIX` + `systemd`)** |
-| Per-client cryptographic token auth + OS DB isolation | No | Varies | Cooperative | **Yes (SHA-256 + `DynamicUser`)** |
-| Multi-owner RBAC + assigned-only member writes | No | Varies | Single-host | **Yes (`OWNER_ONLY`, `NOT_ASSIGNED`)** |
-| Server-side secret/path/email redaction gate | No | Rarely | Client rule | **Yes (`REDACT_FIRST`)** |
-| Safe SSH fallback (never replays uncertain writes) | N/A | N/A | N/A | **Yes (`CHECK_RECEIPT`)** |
-| Chunked SHA-256 off-host backup + offline restore check | Manual | External DB ops | Local backup | **Built-in (`backup` + `verify-backup`)** |
+| Capability | `ssh hub topicboard-mcp` (Local over SSH) | HTTP/SSE Multi-Agent Server | **TopicBoard Hub** |
+| :--- | :---: | :---: | :---: |
+| Zero third-party dependencies (Python stdlib + SQLite) | Yes | No | **Yes** |
+| Zero open TCP/UDP ports / no TLS or OAuth server | Yes | No | **Yes (`AF_UNIX` + `PrivateNetwork=yes`)** |
+| OS-level DB isolation (SSH user cannot read `topics.sqlite3`) | No (SSH user owns DB) | Varies | **Yes (`DynamicUser=yes`, `0700`)** |
+| Forced-command SSH key (`authorized_keys restrict,command=`) | Shell/flag exposure | N/A | **Yes (relay-only, no shell)** |
+| Per-client token auth + multi-owner RBAC + assigned-only writes | Cooperative `--client` | Varies | **Yes (`OWNER_ONLY`, `NOT_ASSIGNED`)** |
+| Safe SSH fallback (`CHECK_RECEIPT` on uncertain writes) | No | N/A | **Yes (LAN → Tailscale + ControlMaster)** |
+| Human board view + chunked SHA-256 off-host verified backup | Local views only | Web UI / external ops | **Built-in (`view`, `backup`, `verify-backup`)** |
+
+> **Honest note vs `ssh hub topicboard-mcp`**: If you only need a single-owner board shared over SSH and trust every SSH session to read/write the SQLite file directly, running [`topicboard-mcp`](https://github.com/harry-water/topicboard-mcp) over SSH stdio is simpler. Choose **TopicBoard Hub** when you want OS-level DB isolation from the SSH login user, per-machine token identity & assignment guardrails, forced-command `authorized_keys`, LAN→Tailscale fallback, `--dual` local+remote routing, and off-host verified backups.
 
 ### 5-Second Live Demo (Zero Setup, Real `AF_UNIX` Socket)
 
@@ -96,6 +97,8 @@ verified backup: topics=1, bytes=61440, sha256=..., non-member denial verified!
 
 ## Quickstart: Linux Hub + Multi-Machine Clients
 
+*(Fastest start: run `topicboard-hub bootstrap linux-hub --ssh-user <user> --clients codex,claude,worker --owners codex,claude --admin codex` to print the complete copy-pasteable install, token fetch, forced-command `authorized_keys`, and MCP snippet plan for your host.)*
+
 ### Step 1: Install on the Linux Hub and client machines
 
 **On the Linux Hub** (install outside `/home` so `systemd`'s `ProtectHome=yes` can execute it cleanly; on Debian/Ubuntu ensure `python3-venv` is installed):
@@ -131,7 +134,7 @@ sudo /opt/topicboard-hub/venv/bin/topicboard-hub init \
   --admin codex \
   --topic-prefix hub- \
   --host-label linux-hub \
-  --redaction strict
+  --redaction relaxed
 ```
 
 This generates one `0600` token file per client under `/etc/topicboard-hub/issued-tokens/<client>.auth`.
@@ -163,9 +166,17 @@ sudo /opt/topicboard-hub/venv/bin/topicboard-hub systemd install \
 The generated unit enforces:
 - `DynamicUser=yes` + `StateDirectoryMode=0700` (SSH users cannot read `topics.sqlite3` directly; config/hashes live read-only under `/etc/topicboard-hub`)
 - `DirectoryMode=0755` on `/run/topicboard-hub/` with `SocketMode=0660` & `SocketGroup=topicboard` so only group members can connect to `hub.sock`
-- `RestrictAddressFamilies=AF_UNIX` (kernel blocks all TCP/UDP networking)
-- `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateDevices=yes`, `CapabilityBoundingSet=`
+- `PrivateNetwork=yes`, `IPAddressDeny=any`, `RestrictAddressFamilies=AF_UNIX` (kernel blocks all TCP/UDP networking while inherited socket activation works cleanly)
+- `SystemCallFilter=@system-service`, `SystemCallArchitectures=native`, `RestrictNamespaces=yes`, `ProtectProc=invisible`, `MemoryDenyWriteExecute=yes`, `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateDevices=yes`, `CapabilityBoundingSet=`
 - `MemoryMax=128M`, `CPUQuota=25%`, `TasksMax=12`
+- Verified via `systemd-analyze verify` + `systemd-analyze security --offline=true` (**0.6 SAFE** exposure score on Debian 13).
+
+**Recommended server-side SSH lock-down (`~/.ssh/authorized_keys` on the Hub):**
+To prevent a dedicated relay SSH key from opening an interactive shell or port-forwarding, prefix the client's public key on the Hub with the forced command printed by `systemd render`:
+
+```text
+restrict,command="/opt/topicboard-hub/venv/bin/topicboard-hub relay --socket /run/topicboard-hub/hub.sock" ssh-ed25519 AAAA...
+```
 
 *(Tip: for local unprivileged testing without systemd, run `topicboard-hub init --data-dir /tmp/hub-data --with-example` followed by `topicboard-hub serve --data-dir /tmp/hub-data --socket /tmp/hub.sock`.)*
 
@@ -219,11 +230,23 @@ Copy the multi-machine guardrail template for each connected client from [`rules
 - **Assigned-only member writes**: non-owner members can only submit `proposal`, `progress`, or `blocker` on subjects assigned to them (`REVIEW_ONLY`, `NOT_ASSIGNED`). Owners cannot silently overwrite a subject currently assigned to another member (`ASSIGNED_ELSEWHERE`). After releasing a subject, use a fresh subject ID (e.g. `smoke-r2`) for a new assignment round so audit history stays unambiguous.
 - **Pinned references**: once a `reference` ID is attached to a `subject`, it cannot be mutated later (`PINNED_REFERENCE`).
 
-### Best-Effort Redaction Guardrail (`--redaction strict|relaxed|off`)
-- **`strict` (default)**: best-effort regex guardrail against accidental leaks — rejects local/system paths (`/Users/`, `/home/`, `/root/`, `/etc/`, `/var/`, `~/`, `C:\`), URI schemes (`https://`, `ssh://`, `file://`, `s3://`), emails, PEM keys, JWTs, common token prefixes (`ghp_`, `github_pat_`, `sk-`, `AKIA`, `xox*-`), `Bearer` headers, inline secrets (`token=`, `password:`, etc.), and 48+ char hex strings with `REDACT_FIRST`, and restricts `reference` to safe artifact IDs (`REF_ID_ONLY`).
-- **`relaxed`**: allows `https://` URLs (e.g. GitHub PR links) while still blocking local paths, `file://`/`ssh://`/`s3://`, emails, keys, JWTs, and common secrets.
+### Best-Effort Redaction Guardrail (`--redaction relaxed|strict|off`)
+- **`relaxed` (default)**: allows `https://` URLs (e.g. GitHub PR/Issue links) while blocking local/system paths (`/Users/`, `/home/`, `/root/`, `/etc/`, `/var/`, `~/`, `C:\`), `file://`/`ssh://`/`s3://`, emails, PEM keys, JWTs, common token prefixes (`ghp_`, `github_pat_`, `sk-`, `AKIA`, `xox*-`), `Bearer` headers, inline secrets (`token=`, `password:`, etc.), and 48+ char hex strings with `REDACT_FIRST`.
+- **`strict`**: additionally blocks `http(s)://` URLs and restricts `reference` to safe artifact IDs (`REF_ID_ONLY`).
 - **`off`**: disables regex redaction (explicit opt-in only).
 - *Note*: regex redaction is an accidental-leak guardrail, not a formal DLP boundary — always treat board records as redacted summaries.
+
+### Human Read-Only Board View (`topicboard-hub view`)
+Because the Hub's SQLite database lives inside a `0700` `DynamicUser` directory, humans inspect the live board over the same SSH/socket channel without needing `root`:
+
+```bash
+# Print all active topics, owners, assignments, verified facts, and open blockers
+topicboard-hub view --client codex --host linux-hub
+
+# Inspect one topic with full checkpoint history, or export 0400 read-only Markdown locally
+topicboard-hub view --client codex --host linux-hub --topic hub-release --log
+topicboard-hub view --client codex --host linux-hub --out-dir ~/HubSnapshot
+```
 
 ### Token Lifecycle Management
 
@@ -265,7 +288,7 @@ Launch `topicboard-hub-mcp` with `--dual --remote-prefix hub-`:
 ## Security Model & Honest Boundaries
 
 - **What TopicBoard Hub enforces**:
-  - Zero network listening surface (`AF_UNIX` only), zero shell expansion on the server, constant-time SHA-256 token authentication, OS-level database isolation (`DynamicUser=yes`), strict per-topic membership & assignment RBAC, server-side secret/path redaction, pre-mutation `previous.sqlite3` preservation on rejected writes/replays, and safe non-replaying SSH write semantics (`CHECK_RECEIPT`).
+  - Zero network listening surface (`AF_UNIX` + `PrivateNetwork=yes`), zero shell expansion on the server, per-client SHA-256 token authentication, OS-level database isolation (`DynamicUser=yes`), strict per-topic membership & assignment RBAC, best-effort accidental-leak redaction, bounded pre-mutation `previous.sqlite3` preservation (≤ 8 MiB DBs), and safe non-replaying SSH write semantics (`CHECK_RECEIPT`) with `ControlMaster` connection reuse (disable via `--no-ssh-multiplex`).
 - **What it does NOT protect against**:
   - A compromised `root` account on the Linux Hub, or two different agents sharing the **same OS user account on the same client workstation** reading each other's `~/.config/topicboard-hub/tokens/<client>.auth` files. Keep same-workstation desktop agents inside a single trust boundary, and separate untrusted workers onto their own OS user or Linux host.
 

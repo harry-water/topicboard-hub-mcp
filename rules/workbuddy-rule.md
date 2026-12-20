@@ -6,3 +6,5 @@ When working on a TopicBoard Hub topic (`hub-*`):
 - Keep checkpoints redacted (no local file paths, URLs, emails, keys, or raw logs — the Hub rejects unredacted writes with `REDACT_FIRST`).
 - On macOS, WorkBuddy requires **Privacy & Security → Local Network** enabled if connecting to a LAN Hub over SSH. When using `--dual` mode inside a sandbox, launch `topicboard-hub-mcp` with `--no-render` (a `projection: "pending"` reply still means your write committed — never double-submit).
 - On `CHECK_RECEIPT`, read state first and only retry with the exact same `request_id` and payload if absent.
+
+Only the topic owner sets `reference` on remote checkpoints. Assigned members use `evidence`. For a missing receipt, add `receipt_request_id` to `topic_read` for the same topic and client. If found, check the recorded version and do not resubmit.

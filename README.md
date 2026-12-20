@@ -2,7 +2,6 @@
 # TopicBoard Hub (`topicboard-hub-mcp`)
 
 [![CI](https://github.com/harry-water/topicboard-hub-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/harry-water/topicboard-hub-mcp/actions/workflows/ci.yml)
-[![PyPI](https://img.shields.io/pypi/v/topicboard-hub-mcp.svg)](https://pypi.org/project/topicboard-hub-mcp/)
 ![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue.svg)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
@@ -97,30 +96,28 @@ verified backup: topics=1, bytes=61440, sha256=..., non-member denial verified!
 
 ## Quickstart: Linux Hub + Multi-Machine Clients
 
-*(Fastest start: run `topicboard-hub bootstrap linux-hub --ssh-user <user> --clients codex,claude,worker --owners codex,claude --admin codex` to print the complete copy-pasteable install, token fetch, forced-command `authorized_keys`, and MCP snippet plan for your host.)*
+### Step 1. Install from source
 
-### Step 1: Install on the Linux Hub and client machines
-
-**On the Linux Hub** (install outside `/home` so `systemd`'s `ProtectHome=yes` can execute it cleanly; on Debian/Ubuntu ensure `python3-venv` is installed):
+This is a source preview. Check out the same revision on the server and clients. Run the bootstrap install commands from the reviewed source checkout.
 
 ```bash
-# Debian/Ubuntu: sudo apt install -y python3-venv
+git clone https://github.com/harry-water/topicboard-hub-mcp.git
+cd topicboard-hub-mcp
+```
+
+Use a dedicated environment on the Linux server. On Debian and Ubuntu, install python3-venv first.
+
+```bash
 sudo python3 -m venv /opt/topicboard-hub/venv
-sudo /opt/topicboard-hub/venv/bin/pip install topicboard-hub-mcp
+sudo /opt/topicboard-hub/venv/bin/pip install .
 sudo ln -sf /opt/topicboard-hub/venv/bin/topicboard-hub /usr/local/bin/topicboard-hub
 ```
 
-**On each client machine (macOS / Linux):**
+On each client, run the following in the checkout.
 
 ```bash
-# Option A (Recommended): install cleanly from PyPI
-uv tool install topicboard-hub-mcp
-# or with pipx:
-pipx install topicboard-hub-mcp
-
-# Option B: zero-install direct run from git (works even on stock Python 3.9)
-git clone https://github.com/harry-water/topicboard-hub-mcp.git ~/topicboard-hub-mcp
-PYTHONPATH=~/topicboard-hub-mcp/src python3 -m topicboard_hub --help
+uv tool install .
+topicboard-hub --version
 ```
 
 ### Step 2: Initialize Hub config & tokens on your Linux server
@@ -223,6 +220,13 @@ Copy the multi-machine guardrail template for each connected client from [`rules
 ---
 
 ## Key Operational Capabilities
+
+### Handoffs and receipts
+
+- Only the topic owner sets `reference` on remote topics. Assigned members put evidence IDs in `evidence`.
+- For an uncertain write, pass `receipt_request_id` alongside the topic and session in `topic_read`. It only checks the current client's own request in this topic. If `receipt.found` is true, verify the returned version. Otherwise check the delta and retry the exact original payload only if needed.
+- New evidence that contradicts a resolution reopens the conflict. Resolve it before closing. Use a new subject for a new measurement round. Active assignments remain complete in state, views and verified backups.
+- New system config directories allow the service account to read configuration and hashes. Issued tokens remain 0600 under a 0700 directory. Existing private directories keep their permissions.
 
 ### Multi-Owner RBAC & Assignment Isolation
 - **Multiple topic owners (`--owners codex,claude`)**: each designated owner can create (`topic_create`) and lead their own `hub-*` topics without being able to assign, decide, verify, or close topics owned by another owner (`OWNER_ONLY`). Every topic includes the Hub `admin` as a read-capable member so centralized off-host backup and recovery stay complete.

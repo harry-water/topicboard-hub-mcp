@@ -52,6 +52,23 @@ def _emit(payload: Dict[str, Any]) -> None:
     print(json.dumps(payload, ensure_ascii=False, indent=2))
 
 
+def _create_config_dir(path: Path, *, system: bool) -> None:
+    """Allow a dynamic service account to traverse new system configuration directories."""
+    try:
+        path.mkdir(mode=0o700, parents=True)
+    except FileExistsError:
+        check(path.is_dir() and not path.is_symlink(), "UNSAFE_DIRECTORY", path=str(path))
+        if system:
+            st = path.stat()
+            check(st.st_uid == 0 and not st.st_mode & 0o022 and st.st_mode & 0o001,
+                  "UNSAFE_DIRECTORY", path=str(path),
+                  hint="Use a dedicated root-owned config directory traversable by the service. Existing permissions were preserved.")
+    else:
+        if system:
+            # mkdir applies the restrictive process umask. Tokens stay in a separate 0700 directory.
+            path.chmod(0o755)
+
+
 def cmd_init(args: argparse.Namespace) -> int:
     os.umask(0o077)
     config_only = bool(args.config_dir)
@@ -77,7 +94,7 @@ def cmd_init(args: argparse.Namespace) -> int:
 
     if config_dir is not None:
         cfg_mode = 0o644 if os.getuid() == 0 else 0o600
-        config_dir.mkdir(mode=0o755 if os.getuid() == 0 else 0o700, parents=True, exist_ok=True)
+        _create_config_dir(config_dir, system=os.getuid() == 0)
         cfg_path = write_hub_config(data_dir, cfg, config_path=config_dir / HUB_CONFIG_FILENAME, mode=cfg_mode)
         auth_path = Path(args.auth_file).expanduser().resolve() if args.auth_file else (config_dir / CLIENTS_AUTH_FILENAME)
         auth_mode = cfg_mode
@@ -428,6 +445,8 @@ def _format_topic_markdown(info: Dict[str, Any], events: Optional[List[Dict[str,
         "",
         "## Assignments",
     ]
+    for section, count in st.get("omitted", {}).items():
+        lines.append(f"- **Incomplete summary** — {count} omitted in {section}. Use --log for full history.")
     if st.get("assignments"):
         for sub, who in st["assignments"].items():
             lines.append(f"- `{sub}` → `{who}`")
@@ -536,7 +555,7 @@ def cmd_bootstrap(args: argparse.Namespace) -> int:
 
     remote_commands = [
         f"sudo python3 -m venv {shlex.quote(venv_dir)}",
-        f"sudo {shlex.quote(venv_dir + '/bin/pip')} install --upgrade topicboard-hub-mcp",
+        f"sudo {shlex.quote(venv_dir + '/bin/pip')} install --upgrade .",
         f"sudo ln -sf {shlex.quote(tbh_bin)} /usr/local/bin/topicboard-hub",
         (
             f"sudo {shlex.quote(tbh_bin)} init --config-dir {shlex.quote(cfg_dir)} "
@@ -567,6 +586,7 @@ def cmd_bootstrap(args: argparse.Namespace) -> int:
         "host": host,
         "dry_run": True,
         "step_1_trust_host_key": f"ssh -- {shlex.quote(host)} true",
+        "step_2_working_directory": "Run the install commands from the same reviewed source checkout on the Hub.",
         "step_2_remote_install_commands": remote_commands,
         "step_3_fetch_client_tokens": copy_steps,
         "step_4_remove_server_tokens": cleanup_cmd,

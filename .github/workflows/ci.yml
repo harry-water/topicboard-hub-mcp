@@ -61,3 +61,40 @@ jobs:
           /tmp/ci-venv/bin/topicboard-hub snippet --client claude --host linux-hub --owner --dual --format json
           /tmp/ci-venv/bin/topicboard-hub init --data-dir /tmp/ci-tbh/data --clients codex,claude,worker --owners codex,claude --admin codex --with-example
           /tmp/ci-venv/bin/topicboard-hub status --data-dir /tmp/ci-tbh/data
+
+  linux-install:
+    name: Fresh systemd install and authenticated round trip
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Exercise the installed wheel as a real DynamicUser
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -d /run/systemd/system
+          venv=/opt/topicboard-hub/venv
+          config=/etc/topicboard-hub
+          sudo apt-get -qq update
+          sudo apt-get -qq install -y python3-venv
+          sudo /usr/bin/python3 -m venv "$venv"
+          sudo "$venv/bin/pip" install .
+          cli="$venv/bin/topicboard-hub"
+          sudo "$cli" init --config-dir "$config" --clients codex,worker --owners codex --admin codex
+          test "$(stat -c %a "$config")" = 755
+          test "$(sudo stat -c %a "$config/issued-tokens")" = 700
+          sudo install -m 600 -o "$(id -un)" "$config/issued-tokens/codex.auth" "$RUNNER_TEMP/test.auth"
+          trap 'sudo systemctl disable --now topicboard-hub.socket topicboard-hub.service || true' EXIT
+          sudo "$cli" systemd install --python "$venv/bin/python3" --config-dir "$config" --socket-group "$(id -gn)"
+          test "$(systemctl show -p DynamicUser --value topicboard-hub.service)" = yes
+          test "$(systemctl show -p MainPID --value topicboard-hub.service)" -gt 0
+          args=(--client codex --socket /run/topicboard-hub/hub.sock --token-file "$RUNNER_TEMP/test.auth" --owner)
+          printf '%s\n' '{"topic_id":"hub-ci","session_id":"ci","request_id":"new","title":"CI","goal":"Check","scope":"CI","members":"codex,worker","template":"project","mode":"relay","summary":"Test","reference":"ci","evidence":"build","next_step":"Read"}' |
+            "$venv/bin/topicboard-hub-mcp" "${args[@]}" --call topic_create |
+            python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["ok"] and r["version"]==1, r'
+          printf '%s\n' '{"topic_id":"hub-ci","session_id":"ci","receipt_request_id":"new"}' |
+            "$venv/bin/topicboard-hub-mcp" "${args[@]}" --call topic_read |
+            python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["receipt"]=={"found":True,"version":1} and r["topic"]["owner"]=="codex", r; print("Fresh install, create and receipt verified")'

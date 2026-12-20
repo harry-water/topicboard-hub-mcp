@@ -2,7 +2,6 @@
 # TopicBoard Hub (`topicboard-hub-mcp`)
 
 [![CI](https://github.com/harry-water/topicboard-hub-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/harry-water/topicboard-hub-mcp/actions/workflows/ci.yml)
-[![PyPI](https://img.shields.io/pypi/v/topicboard-hub-mcp.svg)](https://pypi.org/project/topicboard-hub-mcp/)
 ![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue.svg)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
@@ -97,30 +96,28 @@ verified backup: topics=1, bytes=61440, sha256=..., non-member denial verified!
 
 ## 快速上手：部署 Linux Hub 并接入多端
 
-*(最快上手：运行 `topicboard-hub bootstrap linux-hub --ssh-user <用户名> --clients codex,claude,worker --owners codex,claude --admin codex`，直接输出完整的安装、取回令牌、服务端 `authorized_keys` 锁定命令与 MCP 配置清单。)*
+### 第 1 步　从源码安装
 
-### 第 1 步：在 Linux Hub 与各客户端安装
-
-**在 Linux Hub 服务端**（装在 `/home` 之外，确保 `systemd` 开启 `ProtectHome=yes` 时可正常执行；Debian/Ubuntu 请先确保已装 `python3-venv`）：
+当前为源码试用版。先在服务端和客户端分别检出同一提交。使用 bootstrap 时，也请从核对过的源码目录执行安装命令。
 
 ```bash
-# Debian/Ubuntu: sudo apt install -y python3-venv
+git clone https://github.com/harry-water/topicboard-hub-mcp.git
+cd topicboard-hub-mcp
+```
+
+Linux 服务端使用独立环境。Debian 和 Ubuntu 需先安装 python3-venv。
+
+```bash
 sudo python3 -m venv /opt/topicboard-hub/venv
-sudo /opt/topicboard-hub/venv/bin/pip install topicboard-hub-mcp
+sudo /opt/topicboard-hub/venv/bin/pip install .
 sudo ln -sf /opt/topicboard-hub/venv/bin/topicboard-hub /usr/local/bin/topicboard-hub
 ```
 
-**在各客户端机器（macOS / Linux）：**
+各客户端在上述源码目录运行下列命令。
 
 ```bash
-# 方式 A（推荐）：从 PyPI 干净安装
-uv tool install topicboard-hub-mcp
-# 或使用 pipx：
-pipx install topicboard-hub-mcp
-
-# 方式 B（零安装直跑）：哪怕只有系统自带 Python 3.9 也能直接运行
-git clone https://github.com/harry-water/topicboard-hub-mcp.git ~/topicboard-hub-mcp
-PYTHONPATH=~/topicboard-hub-mcp/src python3 -m topicboard_hub --help
+uv tool install .
+topicboard-hub --version
 ```
 
 ### 第 2 步：在 Linux 服务端初始化配置与令牌
@@ -221,6 +218,13 @@ topicboard-hub snippet \
 ---
 
 ## 核心治理与运维能力
+
+### 交接与回执
+
+- 跨机主题仅负责人填写 `reference`。普通成员用 `evidence` 记录证据编号，在本人分工下提交进度、建议或阻塞。
+- 写入结果不明时，在 `topic_read` 的主题和会话参数之外传入 `receipt_request_id`。系统仅核对本客户端在本题的请求。`receipt.found` 为真时核对原版本，不重复提交。未查到时先看增量，确有必要时原样重试。
+- 同一事项下新核验与裁决不同会重新打开冲突。由负责人用 `resolution` 处理后再结案。不同轮次使用不同事项编号。状态、人工看板和备份核验都保留全部有效分工。
+- 新建系统配置目录允许服务账号访问配置和哈希。签发目录保持 0700，令牌保持 0600。已存在的私有目录不会被自动放宽。
 
 ### 多主控所有权隔离与分工护栏
 - **多主控并行（`--owners codex,claude`）**：每位获准主控均可经 `topic_create` 创建并主导自己的 `hub-*` 主题，且无法越权改派、核验、裁决或结案他人主导的主题（返回 `OWNER_ONLY`）。所有新建主题须将 Hub `admin` 列为可读成员，以保障集中异机备份完整无遗漏。

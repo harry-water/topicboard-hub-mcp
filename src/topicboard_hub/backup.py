@@ -18,6 +18,19 @@ from topicboard_hub.service import HubService
 from topicboard_hub.storage import verify_integrity
 
 
+def assignments_from_history(events):
+    """Reconstruct all active owners from the complete, ordered project history."""
+    active = {}
+    for event in events:
+        if event["kind"] == "assignment":
+            subject, owner = event["subject"], event["assignee"]
+            if owner == "release":
+                active.pop(subject, None)
+            else:
+                active[subject] = owner
+    return active
+
+
 def verify_backup_dir(
     backup_dir: Path,
     *,
@@ -121,13 +134,17 @@ def verify_backup_dir(
                 event_hash = hashlib.sha256(
                     json.dumps(events, sort_keys=True, ensure_ascii=False).encode("utf-8")
                 ).hexdigest()
+                active = assignments_from_history(events)
+                check(not info["state"].get("omitted", {}).get("assignments")
+                      and active == info["state"]["assignments"],
+                      "BAD_BACKUP", reason=f"assignment mismatch in {tid}")
                 summary[tid] = {
                     "version": cursor,
                     "closed": bool(row["closed"]),
                     "owner": info["topic"]["owner"],
                     "members": info["members"],
                     "brief_sha256": info["brief_sha256"],
-                    "assignments": info["state"]["assignments"],
+                    "assignments": active,
                     "contributors": sorted({e["client"] for e in events}),
                     "event_hash": event_hash,
                 }
@@ -226,6 +243,7 @@ def run_offhost_backup(
                 check(
                     full.get("ok")
                     and full["members"] == copy["members"]
+                    and not full["state"].get("omitted", {}).get("assignments")
                     and full["state"]["assignments"] == copy["assignments"]
                     and bool(full["topic"]["closed"]) == copy["closed"]
                     and full["brief_sha256"] == copy["brief_sha256"],

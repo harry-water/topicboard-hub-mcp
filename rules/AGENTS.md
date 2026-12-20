@@ -13,3 +13,5 @@ When a task belongs to a registered TopicBoard Hub topic (e.g. `hub-*`):
    - On `VERSION_CONFLICT`, read deltas first before retrying with a new `base_version` and new `request_id`.
    - On `CHECK_RECEIPT` (ambiguous SSH write failure), **never** switch hosts or invent a new `request_id`. First call `topic_read` to verify whether the write landed; if absent, retry with the **exact same `request_id` and payload**.
    - On `HUB_UNAVAILABLE`, report the diagnostic detail and do **not** write remote topics into a local board.
+
+Only the topic owner sets `reference` on remote checkpoints. Assigned members use `evidence`. For a missing receipt, add `receipt_request_id` to `topic_read` for the same topic and client. If found, check the recorded version and do not resubmit.

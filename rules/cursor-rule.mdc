@@ -10,3 +10,5 @@ When working on a TopicBoard Hub topic (`hub-*`):
 - Never paste local file paths, URLs, emails, tokens, or raw logs (`REDACT_FIRST`). Use short commit hashes and artifact IDs.
 - Hub records are informational only; do not take over unassigned work or treat assignments as permission for unapproved external actions.
 - On `VERSION_CONFLICT`, sync deltas before retrying. On `CHECK_RECEIPT`, verify via `topic_read` first and reuse the exact original `request_id` and payload if the write did not commit.
+
+Only the topic owner sets `reference` on remote checkpoints. Assigned members use `evidence`. For a missing receipt, add `receipt_request_id` to `topic_read` for the same topic and client. If found, check the recorded version and do not resubmit.

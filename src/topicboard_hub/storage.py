@@ -114,15 +114,35 @@ def fetch_events(
     return [{k: v for k, v in dict(row).items() if v != ""} for row in rows]
 
 
+# Only normalize complete duration measurements. Do not infer equivalence
+# from arbitrary prose, evidence strings, similar spelling or unit conversions.
+_DURATION = re.compile(
+    r"(?:(?P<label>[A-Za-z][A-Za-z0-9_.-]*)"
+    r"(?: +is +| *[=:] *))?"
+    r"(?P<value>[+-]?[0-9]+(?:\.[0-9]+)?) *(?P<unit>ms|毫秒|s|秒)"
+)
+
+
+def claim_key(summary: str) -> tuple:
+    match = _DURATION.fullmatch(summary)
+    if match is None:
+        return ("text", summary)
+    unit = match["unit"]
+    return ("duration", match["label"], match["value"], {"毫秒": "ms", "秒": "s"}.get(unit, unit))
+
+
 def compute_state(conn: sqlite3.Connection, topic: sqlite3.Row, branch: str) -> Dict[str, Any]:
     topic_id = topic["topic_id"]
-    facts: Dict[str, Dict[str, Any]] = {}
-    decisions: Dict[str, Dict[str, Any]] = {}
-    blocks: Dict[str, Dict[str, Any]] = {}
+    # facts is a compact display. Never discard a second client's agreement
+    # when checking later revisions by the first (or second) client.
+    claims: Dict[str, Dict[str, Dict[str, Any]]] = {}
+    facts: Dict[str, Any] = {}
+    decisions: Dict[str, Any] = {}
+    blocks: Dict[str, Any] = {}
     conflicts: Dict[str, List[Dict[str, Any]]] = {}
     refs: Dict[str, str] = {}
-    latest: Optional[Dict[str, Any]] = None
-    brief: Optional[Dict[str, Any]] = None
+    latest = None
+    brief = None
 
     for event in fetch_events(conn, topic_id, branch, canonical=True):
         subject = event["subject"]
@@ -135,6 +155,7 @@ def compute_state(conn: sqlite3.Connection, topic: sqlite3.Row, branch: str) -> 
                 conflicts.pop(subject, None)
                 blocks.pop(subject, None)
                 facts.pop(subject, None)
+                claims.pop(subject, None)
                 decisions[subject] = item
             elif kind == "blocker":
                 blocks[subject] = item
@@ -145,20 +166,24 @@ def compute_state(conn: sqlite3.Connection, topic: sqlite3.Row, branch: str) -> 
                     group.append(old)
                 group.append(item)
             else:
-                table = facts if kind == "verified" else decisions
-                old = table.get(subject)
+                # A resolution resets earlier claims and becomes the new
+                # baseline. Only a resolution clears a pending disagreement.
+                current = claims.setdefault(subject, {})
+                if kind == "verified":
+                    current[item["client"]] = item
+                    facts[subject] = item
+                else:
+                    decisions[subject] = item
                 if subject in conflicts:
                     conflicts[subject].append(item)
-                elif old and old["summary"] != item["summary"]:
-                    if old["client"] == item["client"]:
-                        table[subject] = item
-                    else:
-                        group = conflicts.setdefault(subject, [])
-                        if not group:
-                            group.append(old)
-                        group.append(item)
                 else:
-                    table[subject] = item
+                    others = list(current.values())
+                    if subject in decisions:
+                        others.append(decisions[subject])
+                    key = claim_key(item["summary"])
+                    different = [v for v in others if claim_key(v["summary"]) != key]
+                    if different:
+                        conflicts[subject] = [*different, item]
         if "reference" in event:
             refs[subject] = event["reference"]
         latest = event
@@ -196,6 +221,10 @@ def compact_state(raw: Dict[str, Any]) -> Dict[str, Any]:
     omitted: Dict[str, int] = {}
     for name, values in raw.items():
         if name in ("latest", "brief"):
+            continue
+        if name == "assignments":
+            # Assignment ownership must never be inferred from a truncated list.
+            out[name] = dict(values)
             continue
         pairs = list(values.items())
         if name in ("verified", "decisions", "blockers"):
@@ -477,6 +506,14 @@ class Store:
             "next_since_version": end,
             "has_more": end < ver,
         }
+        if "receipt_request_id" in args:
+            row = conn.execute(
+                """SELECT f.version FROM feed f JOIN events e
+                   ON e.event_id=f.event_id AND e.topic_id=f.topic_id
+                   WHERE f.topic_id=? AND f.branch=? AND e.client=? AND e.request_id=?""",
+                (topic_id, client, client, args["receipt_request_id"]),
+            ).fetchone()
+            out["receipt"] = {"found": False} if row is None else {"found": True, "version": row[0]}
         if not delta:
             out["state"] = compact_state(compute_state(conn, topic, client))
         return out

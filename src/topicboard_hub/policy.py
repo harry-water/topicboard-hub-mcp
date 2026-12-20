@@ -183,7 +183,7 @@ _COMMON = {
 }
 _EXTRA = {
     "next_step": line(160, "Next action or unblock condition"),
-    "reference": line(160, "Approved source artifact ID or version tag"),
+    "reference": line(160, "On remote topics only the topic owner may set this artifact ID or version. Members use evidence."),
 }
 _SUBJECT = ident("Stable key shared by events referring to the same fact, blocker, or task")
 
@@ -197,12 +197,15 @@ BASE_TOOLS: List[Dict[str, Any]] = [
     spec(
         "read",
         "Read visible topic state and recent events. Pass since_version or use_cursor for delta paging via next_since_version.",
-        {**_KEY, "since_version": num(), "use_cursor": {"type": "boolean"}, "limit": num(1, 20)},
+        {
+            **_KEY, "since_version": num(), "use_cursor": {"type": "boolean"}, "limit": num(1, 20),
+            "receipt_request_id": ident("Optional. Check the committed version of your own request on this topic."),
+        },
         list(_KEY),
     ),
     spec(
         "checkpoint",
-        "Record an evidence-backed checkpoint. Non-owners on remote hub topics may only post proposal/progress/blocker for subjects assigned to them. Read latest version first.",
+        "Record an evidence-backed checkpoint. On remote topics only the topic owner can set reference. Assigned members use evidence and submit proposal/progress/blocker. Read latest version first.",
         {
             **_COMMON,
             "subject": _SUBJECT,

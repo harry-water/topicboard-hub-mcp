@@ -89,7 +89,7 @@ verified backup: topics=1, bytes=61440, sha256=..., non-member denial verified!
 
 ## 平台支持
 
-- **Hub 服务端（`serve` / `systemd`）**：Linux（Debian / Ubuntu / Arch / Fedora / NixOS，支持 `systemd`），亦支持在 macOS 上用 `--socket` 做本地联调测试。Python 3.9+，零第三方依赖。
+- **Hub 服务端（`serve` / `systemd`）**：Linux（Debian / Ubuntu / Arch / Fedora 原生 `systemd`；NixOS 可用 `systemd render` 生成单元并写入 `configuration.nix` 或配合 `--unit-dir /usr/local/lib/systemd/system`），亦支持在 macOS 上用 `--socket` 做本地联调测试。Python 3.9+，零第三方依赖。
 - **MCP 客户端桥接（`topicboard-hub-mcp`）**：macOS 与 Linux（使用系统标准 `/usr/bin/ssh`）。
 
 ---
@@ -98,9 +98,10 @@ verified backup: topics=1, bytes=61440, sha256=..., non-member denial verified!
 
 ### 第 1 步：在 Linux Hub 与各客户端安装
 
-**在 Linux Hub 服务端**（装在 `/home` 之外，确保 `systemd` 开启 `ProtectHome=yes` 时可正常执行）：
+**在 Linux Hub 服务端**（装在 `/home` 之外，确保 `systemd` 开启 `ProtectHome=yes` 时可正常执行；Debian/Ubuntu 请先确保已装 `python3-venv`）：
 
 ```bash
+# Debian/Ubuntu: sudo apt install -y python3-venv
 sudo python3 -m venv /opt/topicboard-hub/venv
 sudo /opt/topicboard-hub/venv/bin/pip install topicboard-hub-mcp
 sudo ln -sf /opt/topicboard-hub/venv/bin/topicboard-hub /usr/local/bin/topicboard-hub
@@ -123,7 +124,7 @@ PYTHONPATH=~/topicboard-hub-mcp/src python3 -m topicboard_hub --help
 
 ```bash
 # 创建 root 所属的 /etc/topicboard-hub/{hub.json,clients.json}（仅存哈希），并签发每端 0600 令牌
-sudo topicboard-hub init \
+sudo /opt/topicboard-hub/venv/bin/topicboard-hub init \
   --config-dir /etc/topicboard-hub \
   --clients codex,claude,antigravity,worker \
   --owners codex,claude \
@@ -135,24 +136,25 @@ sudo topicboard-hub init \
 
 初始化后会在 `/etc/topicboard-hub/issued-tokens/<client>.auth` 下生成各端令牌：
 1. 将各 `<client>.auth` 安全分发至对应客户端机器的 `~/.config/topicboard-hub/tokens/<client>.auth`（确保权限 `chmod 600`）；
-2. 分发完成后删除服务端上的 `/etc/topicboard-hub/issued-tokens/` 目录，确保 Linux Hub 仅保留 `clients.json` 中的 SHA-256 哈希。
+2. 分发完成后删除服务端上的 `/etc/topicboard-hub/issued-tokens/` 目录，确保 Linux Hub 仅保留 `clients.json` 中的 SHA-256 哈希；
+3. 在每台客户端上先交互式执行一次 `ssh linux-hub true`，把 Hub 主机公钥写入 `~/.ssh/known_hosts`（`StrictHostKeyChecking=yes` 要求）。
 
 ### 第 3 步：部署高加固 `systemd` 套接字激活服务（Linux Hub）
 
-先在 Linux Hub 上创建专用于连接套接字的组（例如 `topicboard`），把允许 SSH 中继的账号加入该组，然后预览或一键安装单元文件：
+先在 Linux Hub 上创建专用于连接套接字的组（例如 `topicboard`），把允许 SSH 中继的账号加入该组（注意：新加组需重新登录或新建 SSH 会话后生效），然后预览或一键安装单元文件：
 
 ```bash
 sudo groupadd -f topicboard
 sudo usermod -aG topicboard <你的-ssh-用户名>
 
 # 预览生成的加固 .socket 与 .service 文件
-topicboard-hub systemd render \
+/opt/topicboard-hub/venv/bin/topicboard-hub systemd render \
   --python /opt/topicboard-hub/venv/bin/python3 \
   --config-dir /etc/topicboard-hub \
   --socket-group topicboard
 
 # 以 root 原子安装（DynamicUser 首次启动时自动初始化 /var/lib/private/topicboard-hub）
-sudo topicboard-hub systemd install \
+sudo /opt/topicboard-hub/venv/bin/topicboard-hub systemd install \
   --python /opt/topicboard-hub/venv/bin/python3 \
   --config-dir /etc/topicboard-hub \
   --socket-group topicboard
@@ -210,15 +212,16 @@ topicboard-hub snippet \
 ## 核心治理与运维能力
 
 ### 多主控所有权隔离与分工护栏
-- **多主控并行（`--owners codex,claude`）**：每位获准主控均可经 `topic_create` 创建并主导自己的 `hub-*` 主题，且跨主控严格隔离（无法越权代签、改派或结案他人主导的主题，返回 `OWNER_ONLY`）。
-- **显式成员可见性**：未被列入 `members` 的客户端在 `topic_list` 中看不到该主题，直查直写均返回 `NOT_FOUND`。所有新建主题强制包含 Hub `admin`，保障集中异机备份完整无遗漏。
-- **非负责人严格分工护栏**：普通成员仅能对自己名下已分工的 `subject` 提交 `proposal` / `progress` / `blocker`（越级返回 `REVIEW_ONLY`，未分工返回 `NOT_ASSIGNED`）；负责人亦不能覆写已派给他人且在途的 `subject`（`ASSIGNED_ELSEWHERE`）。
+- **多主控并行（`--owners codex,claude`）**：每位获准主控均可经 `topic_create` 创建并主导自己的 `hub-*` 主题，且无法越权改派、核验、裁决或结案他人主导的主题（返回 `OWNER_ONLY`）。所有新建主题须将 Hub `admin` 列为可读成员，以保障集中异机备份完整无遗漏。
+- **显式成员可见性**：未被列入 `members` 的客户端在 `topic_list` 中看不到该主题，直查直写均返回 `NOT_FOUND`。
+- **非负责人严格分工护栏**：普通成员仅能对自己名下已分工的 `subject` 提交 `proposal` / `progress` / `blocker`（越级返回 `REVIEW_ONLY`，未分工返回 `NOT_ASSIGNED`）；负责人亦不能覆写已派给他人且在途的 `subject`（`ASSIGNED_ELSEWHERE`）。解除分工后如需新一轮派单，请使用新的 `subject` 编号（如 `smoke-r2`）以保持审计流水清晰。
 - **引用不可篡改**：同一 `subject` 绑定 `reference` 后即锁定，后续不可静默改写（`PINNED_REFERENCE`）。
 
-### 服务端脱敏闸门（`--redaction strict|relaxed|off`）
-- **`strict`（默认）**：自动拦截 `/Users/`、`/home/`、`C:\` 本机路径、`http(s)://` 链接、邮箱、PEM 私钥、`Bearer` 令牌、内联密钥及 48 位以上十六进制串（返回 `REDACT_FIRST`），且限制 `reference` 仅允许安全编号（`REF_ID_ONLY`）。
-- **`relaxed`**：放行 `https://` 链接（便于引用 GitHub PR/Issue），仍拦截本机路径、邮箱、私钥与密钥。
-- **`off`**：显式关闭服务端正则拦截。
+### 服务端防误泄脱敏护栏（`--redaction strict|relaxed|off`）
+- **`strict`（默认）**：尽力而为的正则防误泄护栏——自动拦截 `/Users/`、`/home/`、`/root/`、`/etc/`、`/var/`、`~/`、`C:\` 本机路径、`https://`/`ssh://`/`file://`/`s3://` 链接、邮箱、PEM 私钥、JWT、常见密钥前缀（`ghp_`、`github_pat_`、`sk-`、`AKIA`、`xox*-`）、`Bearer` 令牌、内联密钥及 48 位以上十六进制串（返回 `REDACT_FIRST`），且限制 `reference` 仅允许安全编号（`REF_ID_ONLY`）。
+- **`relaxed`**：放行 `https://` 链接（便于引用 GitHub PR/Issue），仍拦截本机路径、`file://`/`ssh://`/`s3://`、邮箱、JWT 与常见密钥。
+- **`off`**：显式关闭正则护栏。
+- *说明*：正则护栏用于防止日常误贴敏感信息，并非形式化 DLP 边界，请始终只往主题板写入脱敏摘要。
 
 ### 令牌生命周期管理
 

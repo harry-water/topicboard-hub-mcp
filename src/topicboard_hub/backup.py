@@ -159,32 +159,36 @@ def run_offhost_backup(
     host_label = "hub"
     hasher = hashlib.sha256()
     part_path = out_dir / "snapshot.part"
-    with part_path.open("xb") as fh:
-        while True:
-            resp = hub.query("admin_snapshot", {"offset": offset, "digest": digest})
-            check(resp.get("ok"), resp.get("error", "BACKUP_FAILED"))
-            if offset == 0:
-                size = int(resp["size"])
-                digest = str(resp["digest"])
-                host_label = str(resp.get("host", "hub"))
-            check(
-                int(resp["size"]) == size
-                and resp["digest"] == digest
-                and int(resp["offset"]) == offset,
-                "EXPORT_CHANGED",
-            )
-            block = base64.b64decode(resp["block"], validate=True)
-            check(bool(block) and offset + len(block) <= size, "BAD_BACKUP")
-            fh.write(block)
-            hasher.update(block)
-            offset += len(block)
-            if offset == size:
-                break
-        fh.flush()
-        os.fsync(fh.fileno())
+    try:
+        with part_path.open("xb") as fh:
+            while True:
+                resp = hub.query("admin_snapshot", {"offset": offset, "digest": digest})
+                check(resp.get("ok"), resp.get("error", "BACKUP_FAILED"))
+                if offset == 0:
+                    size = int(resp["size"])
+                    digest = str(resp["digest"])
+                    host_label = str(resp.get("host", "hub"))
+                check(
+                    int(resp["size"]) == size
+                    and resp["digest"] == digest
+                    and int(resp["offset"]) == offset,
+                    "EXPORT_CHANGED",
+                )
+                block = base64.b64decode(resp["block"], validate=True)
+                check(bool(block) and offset + len(block) <= size, "BAD_BACKUP")
+                fh.write(block)
+                hasher.update(block)
+                offset += len(block)
+                if offset == size:
+                    break
+            fh.flush()
+            os.fsync(fh.fileno())
 
-    check(hasher.hexdigest() == digest, "DIGEST_MISMATCH")
-    part_path.replace(out_dir / "snapshot.sqlite3")
+        check(hasher.hexdigest() == digest, "DIGEST_MISMATCH")
+        part_path.replace(out_dir / "snapshot.sqlite3")
+    except BaseException:
+        shutil.rmtree(out_dir, ignore_errors=True)
+        raise
 
     receipt = {
         "host": host_label,
@@ -210,36 +214,47 @@ def run_offhost_backup(
     nonmember_denials = int(verify_report["nonmember_denials_verified"])
 
     if verify_live:
-        listed = hub.query("topic_list", {"include_closed": True})
-        check(listed.get("ok"), listed.get("error", "VERIFY_FAILED"))
-        live_versions = {row["topic_id"]: int(row["version"]) for row in listed["topics"]}
-        snap_versions = {tid: int(info["version"]) for tid, info in restored.items()}
-        check(live_versions == snap_versions, "LIVE_DRIFT", live=live_versions, snapshot=snap_versions)
-        for tid, copy in restored.items():
-            key = {"topic_id": tid, "session_id": "backup-verify"}
-            full = hub.query("topic_read", key)
-            check(
-                full.get("ok")
-                and full["members"] == copy["members"]
-                and full["state"]["assignments"] == copy["assignments"]
-                and bool(full["topic"]["closed"]) == copy["closed"]
-                and full["brief_sha256"] == copy["brief_sha256"],
-                "LIVE_MISMATCH",
-                topic_id=tid,
+        try:
+            listed = hub.query("topic_list", {"include_closed": True})
+            check(listed.get("ok"), listed.get("error", "VERIFY_FAILED"))
+            live_versions = {row["topic_id"]: int(row["version"]) for row in listed["topics"]}
+            snap_versions = {tid: int(info["version"]) for tid, info in restored.items()}
+            check(live_versions == snap_versions, "LIVE_DRIFT", live=live_versions, snapshot=snap_versions)
+            for tid, copy in restored.items():
+                key = {"topic_id": tid, "session_id": "backup-verify"}
+                full = hub.query("topic_read", key)
+                check(
+                    full.get("ok")
+                    and full["members"] == copy["members"]
+                    and full["state"]["assignments"] == copy["assignments"]
+                    and bool(full["topic"]["closed"]) == copy["closed"]
+                    and full["brief_sha256"] == copy["brief_sha256"],
+                    "LIVE_MISMATCH",
+                    topic_id=tid,
+                )
+                events: List[Dict[str, Any]] = []
+                cursor = 0
+                while True:
+                    page = hub.query("topic_read", {**key, "since_version": cursor, "limit": 20})
+                    check(page.get("ok") and int(page["version"]) == copy["version"], "LIVE_DRIFT")
+                    events.extend(page["events"])
+                    cursor = int(page["next_since_version"])
+                    if not page["has_more"]:
+                        break
+                live_hash = hashlib.sha256(
+                    json.dumps(events, sort_keys=True, ensure_ascii=False).encode("utf-8")
+                ).hexdigest()
+                check(live_hash == copy["event_hash"], "HISTORY_MISMATCH", topic_id=tid)
+        except Problem as exc:
+            # Snapshot itself passed offline verification, but live Hub moved concurrently; mark clearly.
+            (out_dir / "unverified.json").write_text(
+                json.dumps({"error": exc.body, "snapshot_topics": restored}, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
+                encoding="utf-8",
             )
-            events: List[Dict[str, Any]] = []
-            cursor = 0
-            while True:
-                page = hub.query("topic_read", {**key, "since_version": cursor, "limit": 20})
-                check(page.get("ok") and int(page["version"]) == copy["version"], "LIVE_DRIFT")
-                events.extend(page["events"])
-                cursor = int(page["next_since_version"])
-                if not page["has_more"]:
-                    break
-            live_hash = hashlib.sha256(
-                json.dumps(events, sort_keys=True, ensure_ascii=False).encode("utf-8")
-            ).hexdigest()
-            check(live_hash == copy["event_hash"], "HISTORY_MISMATCH", topic_id=tid)
+            for item in out_dir.iterdir():
+                if item.is_file():
+                    os.chmod(item, 0o400)
+            raise
 
     (out_dir / "verified.json").write_text(
         json.dumps(restored, indent=2, sort_keys=True, ensure_ascii=False) + "\n",

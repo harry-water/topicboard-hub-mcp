@@ -76,13 +76,18 @@ def _atomic_write_text(path: Path, content: str, mode: int = 0o600) -> Path:
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     check(not path.parent.is_symlink() and path.parent.is_dir(), "UNSAFE_DIRECTORY", path=str(path.parent))
     preserve_owner = None
-    if os.getuid() == 0 and path.exists():
+    effective_mode = mode
+    if path.exists():
         st = path.stat()
-        preserve_owner = (st.st_uid, st.st_gid)
+        if os.getuid() == 0:
+            preserve_owner = (st.st_uid, st.st_gid)
+            # Preserve existing safe read-only-for-others mode (e.g. 0644) when replacing config files.
+            if (st.st_mode & 0o022) == 0 and (st.st_mode & 0o777) != 0:
+                effective_mode = st.st_mode & 0o777
     fd, raw_tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
     tmp = Path(raw_tmp)
     try:
-        os.fchmod(fd, mode)
+        os.fchmod(fd, effective_mode)
         if preserve_owner is not None:
             os.fchown(fd, preserve_owner[0], preserve_owner[1])
         with os.fdopen(fd, "w", encoding="utf-8") as fh:

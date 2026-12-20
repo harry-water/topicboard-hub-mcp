@@ -30,8 +30,18 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
-      - name: Run unit test suite and live Unix-socket demo
+      - name: Run unit test suite, version parity check, and live Unix-socket demo
         run: |
+          python -c '
+          import json, re
+          from pathlib import Path
+          pkg_ver = re.search(r"__version__\s*=\s*\"([^\"]+)\"", Path("src/topicboard_hub/__init__.py").read_text()).group(1)
+          py_ver = re.search(r"(?m)^version\s*=\s*\"([^\"]+)\"", Path("pyproject.toml").read_text()).group(1)
+          srv = json.loads(Path("server.json").read_text())
+          assert pkg_ver == py_ver == srv["version"] == srv["packages"][0]["version"], (pkg_ver, py_ver, srv["version"])
+          assert "mcp-name: " + srv["name"] in Path("README.md").read_text()
+          print("Version & MCP manifest parity OK:", pkg_ver)
+          '
           python -m unittest discover -s tests -v
           python examples/demo.py
 

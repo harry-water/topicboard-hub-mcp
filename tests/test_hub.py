@@ -452,12 +452,19 @@ class HubCoreTests(unittest.TestCase):
         for bad_text in (
             "Check /Users/alice/secret.txt",
             "Look at /home/bob/data",
+            "Read /etc/shadow now",
+            "Check ~/private-notes",
             r"Open C:\Users\alice\keys.pem",
             "Visit https://internal.example.com/admin",
+            "Clone ssh://git@internal/repo.git",
             "Email alice@example.com for access",
             "-----BEGIN PRIVATE KEY-----",
             "Authorization: Bearer tok12345",
             "password=hunter2",
+            "ghp_1234567890abcdefghijklmnop",
+            "sk-proj-1234567890abcdefghijklmnop",
+            "AKIAIOSFODNN7EXAMPLE",
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc123def456",
             "digest " + "a" * 48,
         ):
             res = self.req(
@@ -548,21 +555,31 @@ class HubCoreTests(unittest.TestCase):
         snap_after_v2 = sha256_file(prev_file)
         self.assertNotEqual(snap_before_v2, snap_after_v2)
 
-        # Rejected write (stale base_version=1) MUST NOT clobber previous.sqlite3
-        bad = self.req(
-            "codex",
-            "topic_checkpoint",
-            {**v2_args, "request_id": "cx-stale"},
-        )
-        self.assertEqual(bad["error"], "VERSION_CONFLICT")
+        # Rejected write (stale base_version=1) MUST NOT clobber previous.sqlite3 or call snapshot_db
+        with mock.patch.object(service_mod, "snapshot_db", wraps=service_mod.snapshot_db) as spy:
+            bad = self.req(
+                "codex",
+                "topic_checkpoint",
+                {**v2_args, "request_id": "cx-stale"},
+            )
+            self.assertEqual(bad["error"], "VERSION_CONFLICT")
+            self.assertEqual(spy.call_count, 0)
         self.assertEqual(sha256_file(prev_file), snap_after_v2)
         self.assertFalse((self.hub_dir / "previous.tmp").exists())
 
-        # Exact replay MUST NOT clobber previous.sqlite3
-        rep = self.req("codex", "topic_checkpoint", v2_args)
-        self.assertTrue(rep["replayed"])
+        # Exact replay MUST NOT clobber previous.sqlite3 or call snapshot_db
+        with mock.patch.object(service_mod, "snapshot_db", wraps=service_mod.snapshot_db) as spy:
+            rep = self.req("codex", "topic_checkpoint", v2_args)
+            self.assertTrue(rep["replayed"])
+            self.assertEqual(spy.call_count, 0)
         self.assertEqual(sha256_file(prev_file), snap_after_v2)
         self.assertFalse((self.hub_dir / "previous.tmp").exists())
+
+        # Startup fails fast if clients.json is missing
+        missing_auth = self.tmp / "missing-clients.json"
+        with self.assertRaises(Problem) as ctx:
+            HubService(self.hub_dir, auth_path=missing_auth)
+        self.assertEqual(ctx.exception.body["error"], "NOT_INITIALIZED")
 
 
 class SocketRelayMCPAndBackupTests(unittest.TestCase):

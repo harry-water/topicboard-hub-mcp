@@ -133,7 +133,17 @@ class HubStore(Store):
             check(pinned is None, "PINNED_REFERENCE")
 
         redact_payload(args, policy=cfg.redaction)
-        return super().mutate(conn, topic, client, tool, args)
+        # Validate closed + base_version CAS before taking the pre-mutation recovery snapshot
+        # so rejected writes/spam never waste CPU/IO copying the database.
+        check(not topic["closed"], "CLOSED")
+        ver = int(
+            conn.execute(
+                "SELECT version FROM branches WHERE topic_id=? AND branch=?", (tid, client)
+            ).fetchone()[0]
+        )
+        check(args["base_version"] == ver, "VERSION_CONFLICT", version=ver)
+        out = super().mutate(conn, topic, client, tool, args)
+        return out
 
     def create_hub_topic(self, client: str, args: Dict[str, Any]) -> Dict[str, Any]:
         cfg = self.hub_config
@@ -212,6 +222,113 @@ class HubStore(Store):
             "projection": self.flush(),
         }
 
+    def precheck_mutation(self, client: str, tool: str, args: Dict[str, Any]) -> bool:
+        """Cheap read-only preflight before taking a pre-mutation recovery snapshot.
+
+        Returns False if the request is an exact idempotent replay (no snapshot needed),
+        raises Problem immediately on any rejected write, and returns True only when a
+        new mutation is ready to commit.
+        """
+        cfg = self.hub_config
+        tid = args["topic_id"]
+        if tool == "topic_create":
+            check(client in cfg.owners, "OWNER_ONLY")
+            if cfg.topic_prefix:
+                check(
+                    tid.startswith(cfg.topic_prefix) and len(tid) > len(cfg.topic_prefix),
+                    "BAD_TOPIC",
+                    expected_prefix=cfg.topic_prefix,
+                )
+            members = [part.strip() for part in args["members"].split(",")]
+            check(
+                all(bool(m) for m in members)
+                and len(members) == len(set(members))
+                and cfg.admin in members
+                and client in members
+                and set(members) <= set(cfg.clients),
+                "BAD_MEMBERS",
+            )
+            if cfg.redaction == "strict":
+                ref = args["reference"]
+                check(bool(re.fullmatch(REF_ID, ref)) and ".." not in ref, "REF_ID_ONLY")
+            redact_payload(args, policy=cfg.redaction)
+            existing = self.c.execute(
+                "SELECT owner FROM topics WHERE topic_id=?", (tid,)
+            ).fetchone()
+            if existing is not None:
+                digest = fingerprint("topic_create", args)
+                old = self.c.execute(
+                    "SELECT fingerprint, client FROM events WHERE topic_id=? AND kind='created'",
+                    (tid,),
+                ).fetchone()
+                check(
+                    old is not None
+                    and old[0] == digest
+                    and old[1] == client
+                    and existing[0] == client,
+                    "ALREADY_EXISTS",
+                )
+                return False
+            return True
+
+        topic = authorize(self.c, tid, client)
+        owner = topic["owner"]
+        check(matches_remote_topic(tid, cfg.topic_prefix, cfg.legacy_topics), "NOT_FOUND")
+        digest = fingerprint(tool, args)
+        old = self.c.execute(
+            """SELECT e.fingerprint FROM events e JOIN feed f ON e.event_id=f.event_id
+               WHERE e.topic_id=? AND e.client=? AND e.request_id=? AND f.branch=?""",
+            (tid, client, args["request_id"], client),
+        ).fetchone()
+        if old is not None:
+            check(old[0] == digest, "REQUEST_REUSED")
+            return False
+
+        check(not topic["closed"], "CLOSED")
+        ver = int(
+            self.c.execute(
+                "SELECT version FROM branches WHERE topic_id=? AND branch=?", (tid, client)
+            ).fetchone()[0]
+        )
+        check(args["base_version"] == ver, "VERSION_CONFLICT", version=ver)
+
+        sub = args.get("subject", "topic")
+        if tool == "topic_checkpoint":
+            if client != owner:
+                check(args["kind"] in MEMBER_ALLOWED_KINDS, "REVIEW_ONLY")
+                check("reference" not in args, "OWNER_ONLY")
+                assigned = self.c.execute(
+                    "SELECT assignee FROM assignments WHERE topic_id=? AND subject=?",
+                    (tid, sub),
+                ).fetchone()
+                check(assigned is not None and assigned[0] == client, "NOT_ASSIGNED")
+            elif self.c.execute(
+                "SELECT 1 FROM assignments WHERE topic_id=? AND subject=? AND assignee<>?",
+                (tid, sub, client),
+            ).fetchone():
+                raise Problem("ASSIGNED_ELSEWHERE")
+        else:
+            check(owner == client, "OWNER_ONLY")
+            if tool == "topic_assign" and args.get("assignee") != "release":
+                prev = self.c.execute(
+                    "SELECT 1 FROM events WHERE topic_id=? AND subject=? AND kind='assignment' AND request_id<>?",
+                    (tid, sub, args["request_id"]),
+                ).fetchone()
+                check(prev is None, "NEW_ASSIGNMENT_ID_REQUIRED")
+
+        if "reference" in args:
+            ref = args["reference"]
+            if cfg.redaction == "strict":
+                check(bool(re.fullmatch(REF_ID, ref)) and ".." not in ref, "REF_ID_ONLY")
+            pinned = self.c.execute(
+                "SELECT 1 FROM events WHERE topic_id=? AND subject=? AND reference<>'' AND reference<>?",
+                (tid, sub, ref),
+            ).fetchone()
+            check(pinned is None, "PINNED_REFERENCE")
+
+        redact_payload(args, policy=cfg.redaction)
+        return True
+
     def describe_topic(self, topic_id: str) -> Dict[str, Any]:
         """Return membership list and SHA-256 digest of the approved initial brief."""
         members = [
@@ -235,14 +352,15 @@ class HubStore(Store):
         }
 
 
-def snapshot_db(store: Store, filename: str) -> Path:
+def snapshot_db(store: Store, filename: str, *, verify_quick: bool = True) -> Path:
     path = store.data / filename
     if path.exists():
         path.unlink()
     with contextlib.closing(sqlite3.connect(str(path))) as snap:
         store.c.backup(snap)
         snap.execute("PRAGMA journal_mode=DELETE")
-        check(snap.execute("PRAGMA quick_check").fetchone()[0] == "ok", "BACKUP_FAILED")
+        if verify_quick:
+            check(snap.execute("PRAGMA quick_check").fetchone()[0] == "ok", "BACKUP_FAILED")
     os.chmod(path, 0o600)
     return path
 
@@ -269,6 +387,9 @@ class HubService:
         )
         self.config.validate()
         self.auth = ClientAuthStore(auth_path or (self.data_dir / CLIENTS_AUTH_FILENAME))
+        # Fail fast at startup if clients.json is missing, unreadable, or malformed.
+        self.auth.load()
+        self._export_cache: Optional[Tuple[int, int, int, str]] = None
         self.store = HubStore(self.data_dir, self.config, initialize=auto_initialize)
         check(
             self.store.c.execute("PRAGMA quick_check").fetchone()[0] == "ok",
@@ -280,7 +401,7 @@ class HubService:
         self.store.close()
 
     def _export_piece(self, args: Dict[str, Any]) -> Dict[str, Any]:
-        """Admin-only chunked frozen SQLite export (256 KiB pages with SHA-256 verification)."""
+        """Admin-only chunked frozen SQLite export (256 KiB pages with cached SHA-256 verification)."""
         check(
             set(args) == {"offset", "digest"}
             and type(args["offset"]) is int
@@ -289,29 +410,42 @@ class HubService:
             "BAD_REQUEST",
         )
         cfg = self.config
-        placeholders = ",".join("?" for _ in cfg.owners)
         share_placeholders = ",".join("?" for _ in SHAREABLE)
+        # Require only that admin is a member of every shareable non-blind topic so removing a
+        # historical owner from hub.json never blocks off-host backups.
         invalid = self.store.c.execute(
             f"""SELECT 1 FROM topics t
-                WHERE owner NOT IN ({placeholders})
-                   OR mode='blind'
+                WHERE mode='blind'
                    OR visibility NOT IN ({share_placeholders})
                    OR NOT EXISTS(
                        SELECT 1 FROM branches b WHERE b.topic_id=t.topic_id AND b.branch=?
                    )""",
-            (*cfg.owners, *SHAREABLE, cfg.admin),
+            (*SHAREABLE, cfg.admin),
         ).fetchone()
         check(invalid is None, "DENIED")
 
         export_file = self.store.data / "export.sqlite3"
         if args["offset"] == 0:
-            tmp_snap = snapshot_db(self.store, "export.tmp")
+            tmp_snap = snapshot_db(self.store, "export.tmp", verify_quick=True)
             os.replace(tmp_snap, export_file)
-        check(export_file.is_file() and not export_file.is_symlink(), "BAD_REQUEST")
-        digest = sha256_file(export_file)
+            st = export_file.stat()
+            digest = sha256_file(export_file)
+            self._export_cache = (st.st_ino, st.st_size, st.st_mtime_ns, digest)
+        else:
+            check(export_file.is_file() and not export_file.is_symlink(), "BAD_REQUEST")
+            st = export_file.stat()
+            if (
+                self._export_cache is not None
+                and self._export_cache[:3] == (st.st_ino, st.st_size, st.st_mtime_ns)
+            ):
+                digest = self._export_cache[3]
+            else:
+                digest = sha256_file(export_file)
+                self._export_cache = (st.st_ino, st.st_size, st.st_mtime_ns, digest)
+
         expected_digest = "" if args["offset"] == 0 else digest
         check(args["digest"] == expected_digest, "EXPORT_CHANGED")
-        size = export_file.stat().st_size
+        size = st.st_size
         check(args["offset"] < size, "INVALID_CURSOR")
         with export_file.open("rb") as fh:
             fh.seek(args["offset"])
@@ -359,8 +493,10 @@ class HubService:
                 out.update(self.store.describe_topic(tid))
             return out
 
-        # Preserve previous.sqlite3 on rejected writes and idempotent replays.
-        tmp_prev = snapshot_db(self.store, "previous.tmp")
+        # Run cheap read-only preflight before copying the database so rejected writes
+        # and exact replays never waste CPU/IO or risk clobbering previous.sqlite3.
+        needs_snapshot = self.store.precheck_mutation(client, tool, args)
+        tmp_prev = snapshot_db(self.store, "previous.tmp", verify_quick=False) if needs_snapshot else None
         committed = False
         replaced = False
         try:
@@ -368,7 +504,7 @@ class HubService:
                 out = self.store.create_hub_topic(client, args)
             else:
                 out = self.store.call(client, tool, args)
-            if out.get("ok") and not out.get("replayed"):
+            if out.get("ok") and not out.get("replayed") and tmp_prev is not None:
                 committed = True
                 os.replace(tmp_prev, self.store.data / "previous.sqlite3")
                 replaced = True
@@ -376,8 +512,7 @@ class HubService:
                 out["projection"] = self.store.flush()
             return out
         finally:
-            # Remove unused temp snapshot on rejection/replay; keep it if commit succeeded but replace failed.
-            if not replaced and not committed and tmp_prev.exists():
+            if tmp_prev is not None and not replaced and not committed and tmp_prev.exists():
                 with contextlib.suppress(OSError):
                     tmp_prev.unlink()
 

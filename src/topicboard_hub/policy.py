@@ -38,14 +38,20 @@ KINDS = (
 )
 MEMBER_ALLOWED_KINDS = frozenset({"proposal", "progress", "blocker"})
 
-# Strict redaction matches Studio Topics 2.0: blocks local paths, URLs, emails, keys, bearer/secrets, long hex.
-_REDACT_STRICT_RE = re.compile(
-    r"(?i)(?:/Users/|/home/|[A-Z]:\\|https?://|[\w.+-]+@[\w.-]+\.|BEGIN .*KEY|Bearer\s|(?:token|cookie|password|secret)\s*[:=]|[0-9a-f]{48,})"
+# Best-effort redaction guardrails against accidental leaks of local paths, URLs, emails, and common credentials.
+_COMMON_SECRET_PATTERNS = (
+    r"/Users/|/home/|/root/|/etc/|/var/|(?:^|[\s(\"'`])~/|[A-Z]:\\"
+    r"|[\w.+-]+@[\w.-]+\."
+    r"|BEGIN [A-Z0-9 ]*KEY"
+    r"|Bearer\s"
+    r"|(?:token|cookie|password|secret)\s*[:=]"
+    r"|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}"
+    r"|sk-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}"
+    r"|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
+    r"|[0-9a-f]{48,}"
 )
-# Relaxed redaction permits https:// URLs while still blocking local paths, emails, keys, secrets, and long hex.
-_REDACT_RELAXED_RE = re.compile(
-    r"(?i)(?:/Users/|/home/|[A-Z]:\\|[\w.+-]+@[\w.-]+\.|BEGIN .*KEY|Bearer\s|(?:token|cookie|password|secret)\s*[:=]|[0-9a-f]{48,})"
-)
+_REDACT_STRICT_RE = re.compile(r"(?i)(?:[a-z][a-z0-9+.-]*://|" + _COMMON_SECRET_PATTERNS + r")")
+_REDACT_RELAXED_RE = re.compile(r"(?i)(?:(?:file|ssh|s3)://|" + _COMMON_SECRET_PATTERNS + r")")
 
 
 class Problem(Exception):
@@ -197,7 +203,7 @@ BASE_TOOLS: List[Dict[str, Any]] = [
     ),
     spec(
         "assign",
-        "Owner-only: record or release a task assignment (pass assignee='release' to clear). Does not dispatch or invoke other agents.",
+        "Owner-only: record or release a task assignment (pass assignee='release' to clear). Use a fresh subject ID for a new assignment round after release. Does not dispatch or invoke other agents.",
         {
             **_COMMON,
             "subject": _SUBJECT,

@@ -161,7 +161,8 @@ def install_units(
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
                 probe.settimeout(5.0)
                 probe.connect(spec.socket_path)
-                probe.sendall(b'{"auth":"invalid","tool":"topic_list","args":{}}\n')
+                # Send a valid 64-hex nonexistent token so preflight exercises clients.json loading too.
+                probe.sendall(b'{"auth":"' + b"0" * 64 + b'","tool":"topic_list","args":{}}\n')
                 reply = json.loads(probe.recv(2048).decode("utf-8"))
                 check(reply.get("error") == "DENIED", "AUTH_PREFLIGHT_FAILED")
         return {
@@ -172,7 +173,7 @@ def install_units(
             "started": start_now,
         }
     except BaseException:
-        subprocess.run([systemctl_bin, "stop", sock_name, svc_name], check=False)
+        subprocess.run([systemctl_bin, "disable", "--now", sock_name, svc_name], check=False)
         for p in reversed(created):
             if p.is_file() or p.is_symlink():
                 p.unlink()

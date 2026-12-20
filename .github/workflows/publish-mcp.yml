@@ -1,13 +1,9 @@
 name: Publish to Official MCP Registry
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - server.json
-      - .github/workflows/publish-mcp.yml
-  release:
-    types: [published]
+  workflow_run:
+    workflows: ["Publish to PyPI"]
+    types: [completed]
   workflow_dispatch:
 
 permissions:
@@ -17,6 +13,7 @@ permissions:
 jobs:
   publish-mcp:
     name: Validate & Publish to registry.modelcontextprotocol.io
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout

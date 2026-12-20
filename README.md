@@ -89,7 +89,7 @@ verified backup: topics=1, bytes=61440, sha256=..., non-member denial verified!
 
 ## Platform Support
 
-- **Hub daemon (`serve` / `systemd`)**: Linux (`systemd` on Debian, Ubuntu, Arch, Fedora, NixOS) or macOS for local Unix-socket dev/testing. Python 3.9+, zero third-party packages.
+- **Hub daemon (`serve` / `systemd`)**: Linux (`systemd` on Debian, Ubuntu, Arch, Fedora; on NixOS use `systemd render` to declare units in `configuration.nix` or pass `--unit-dir /usr/local/lib/systemd/system`), plus macOS for local Unix-socket dev/testing. Python 3.9+, zero third-party packages.
 - **MCP client bridge (`topicboard-hub-mcp`)**: macOS and Linux with standard OpenSSH (`/usr/bin/ssh`).
 
 ---
@@ -98,9 +98,10 @@ verified backup: topics=1, bytes=61440, sha256=..., non-member denial verified!
 
 ### Step 1: Install on the Linux Hub and client machines
 
-**On the Linux Hub** (install outside `/home` so `systemd`'s `ProtectHome=yes` can execute it cleanly):
+**On the Linux Hub** (install outside `/home` so `systemd`'s `ProtectHome=yes` can execute it cleanly; on Debian/Ubuntu ensure `python3-venv` is installed):
 
 ```bash
+# Debian/Ubuntu: sudo apt install -y python3-venv
 sudo python3 -m venv /opt/topicboard-hub/venv
 sudo /opt/topicboard-hub/venv/bin/pip install topicboard-hub-mcp
 sudo ln -sf /opt/topicboard-hub/venv/bin/topicboard-hub /usr/local/bin/topicboard-hub
@@ -123,7 +124,7 @@ PYTHONPATH=~/topicboard-hub-mcp/src python3 -m topicboard_hub --help
 
 ```bash
 # Create root-owned /etc/topicboard-hub/{hub.json,clients.json} (hashes only) + 0600 client tokens
-sudo topicboard-hub init \
+sudo /opt/topicboard-hub/venv/bin/topicboard-hub init \
   --config-dir /etc/topicboard-hub \
   --clients codex,claude,antigravity,worker \
   --owners codex,claude \
@@ -136,23 +137,24 @@ sudo topicboard-hub init \
 This generates one `0600` token file per client under `/etc/topicboard-hub/issued-tokens/<client>.auth`.
 1. Copy each `<client>.auth` securely (e.g. `scp`) to `~/.config/topicboard-hub/tokens/<client>.auth` (`chmod 600`) on the client machine(s) that run that agent.
 2. Remove `/etc/topicboard-hub/issued-tokens/` from the Linux Hub so the server retains **only** SHA-256 hashes in `clients.json`.
+3. On each client machine, run `ssh linux-hub true` once interactively so the Hub's SSH host key is recorded in `~/.ssh/known_hosts` (required by `StrictHostKeyChecking=yes`).
 
 ### Step 3: Run the hardened `systemd` Unix-socket service (Linux Hub)
 
-Create a dedicated Unix group (e.g. `topicboard`) containing the SSH login user(s) allowed to reach the relay socket, then preview or install the hardened units:
+Create a dedicated Unix group (e.g. `topicboard`) containing the SSH login user(s) allowed to reach the relay socket (note: new group membership takes effect on new SSH sessions / after re-login), then preview or install the hardened units:
 
 ```bash
 sudo groupadd -f topicboard
 sudo usermod -aG topicboard <your-ssh-user>
 
 # Preview the hardened .socket and .service files
-topicboard-hub systemd render \
+/opt/topicboard-hub/venv/bin/topicboard-hub systemd render \
   --python /opt/topicboard-hub/venv/bin/python3 \
   --config-dir /etc/topicboard-hub \
   --socket-group topicboard
 
 # Install atomically as root (DynamicUser auto-initializes /var/lib/private/topicboard-hub)
-sudo topicboard-hub systemd install \
+sudo /opt/topicboard-hub/venv/bin/topicboard-hub systemd install \
   --python /opt/topicboard-hub/venv/bin/python3 \
   --config-dir /etc/topicboard-hub \
   --socket-group topicboard
@@ -212,15 +214,16 @@ Copy the multi-machine guardrail template for each connected client from [`rules
 ## Key Operational Capabilities
 
 ### Multi-Owner RBAC & Assignment Isolation
-- **Multiple topic owners (`--owners codex,claude`)**: each designated owner can create (`topic_create`) and lead their own `hub-*` topics, while remaining strictly isolated from topics owned by other owners (`OWNER_ONLY`).
-- **Explicit per-topic membership**: non-members cannot see a topic in `topic_list` and receive `NOT_FOUND` on direct reads/writes. Every topic requires the Hub `admin` in `members` so centralized off-host backup and recovery stay complete.
-- **Assigned-only member writes**: non-owner members can only submit `proposal`, `progress`, or `blocker` on subjects assigned to them (`REVIEW_ONLY`, `NOT_ASSIGNED`). Owners cannot silently overwrite a subject currently assigned to another member (`ASSIGNED_ELSEWHERE`).
+- **Multiple topic owners (`--owners codex,claude`)**: each designated owner can create (`topic_create`) and lead their own `hub-*` topics without being able to assign, decide, verify, or close topics owned by another owner (`OWNER_ONLY`). Every topic includes the Hub `admin` as a read-capable member so centralized off-host backup and recovery stay complete.
+- **Explicit per-topic membership**: non-members cannot see a topic in `topic_list` and receive `NOT_FOUND` on direct reads/writes.
+- **Assigned-only member writes**: non-owner members can only submit `proposal`, `progress`, or `blocker` on subjects assigned to them (`REVIEW_ONLY`, `NOT_ASSIGNED`). Owners cannot silently overwrite a subject currently assigned to another member (`ASSIGNED_ELSEWHERE`). After releasing a subject, use a fresh subject ID (e.g. `smoke-r2`) for a new assignment round so audit history stays unambiguous.
 - **Pinned references**: once a `reference` ID is attached to a `subject`, it cannot be mutated later (`PINNED_REFERENCE`).
 
-### Server-Side Redaction Gate (`--redaction strict|relaxed|off`)
-- **`strict` (default)**: blocks local paths (`/Users/`, `/home/`, `C:\`), `http(s)://` URLs, emails, PEM private keys, `Bearer` headers, inline secrets (`token=`, `password:`, etc.), and 48+ char hex tokens with `REDACT_FIRST`, and restricts `reference` to safe artifact IDs (`REF_ID_ONLY`).
-- **`relaxed`**: allows `https://` URLs (e.g. GitHub PR links) while still blocking local paths, emails, keys, and secrets.
-- **`off`**: disables server-side regex redaction (explicit opt-in only).
+### Best-Effort Redaction Guardrail (`--redaction strict|relaxed|off`)
+- **`strict` (default)**: best-effort regex guardrail against accidental leaks — rejects local/system paths (`/Users/`, `/home/`, `/root/`, `/etc/`, `/var/`, `~/`, `C:\`), URI schemes (`https://`, `ssh://`, `file://`, `s3://`), emails, PEM keys, JWTs, common token prefixes (`ghp_`, `github_pat_`, `sk-`, `AKIA`, `xox*-`), `Bearer` headers, inline secrets (`token=`, `password:`, etc.), and 48+ char hex strings with `REDACT_FIRST`, and restricts `reference` to safe artifact IDs (`REF_ID_ONLY`).
+- **`relaxed`**: allows `https://` URLs (e.g. GitHub PR links) while still blocking local paths, `file://`/`ssh://`/`s3://`, emails, keys, JWTs, and common secrets.
+- **`off`**: disables regex redaction (explicit opt-in only).
+- *Note*: regex redaction is an accidental-leak guardrail, not a formal DLP boundary — always treat board records as redacted summaries.
 
 ### Token Lifecycle Management
 

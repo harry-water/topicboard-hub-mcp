@@ -453,6 +453,12 @@ def _format_topic_markdown(info: Dict[str, Any], events: Optional[List[Dict[str,
     else:
         lines.append("- None")
 
+    if st.get("reviews"):
+        lines += ["", "## Submission reviews"]
+        for item in st["reviews"].values():
+            lines.append(f"- Submission v{item['submission_version']} · {item['review_status']}"
+                         f" · `{item['subject']}` · v{item['version']} `{item['client']}`")
+
     lines += ["", "## Verified Facts & Decisions"]
     found_facts = False
     for sec in ("verified", "decisions"):
@@ -476,6 +482,9 @@ def _format_topic_markdown(info: Dict[str, Any], events: Optional[List[Dict[str,
     if events is not None:
         lines += ["", "## Checkpoint Log"]
         for ev in events:
+            if "review_status" in ev:
+                lines.append(f"- Submission v{ev['submission_version']} · {ev['review_status']}"
+                             f" · recorded at v{ev['version']}")
             lines.append(
                 f"- **v{ev['version']}** `{ev['created']}` `{ev['client']}` `{ev['kind']}` `{ev['subject']}` — {ev['summary']} *(evidence: {ev['evidence']})*"
             )

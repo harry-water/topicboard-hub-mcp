@@ -12,3 +12,5 @@ When working on a TopicBoard Hub topic (`hub-*`):
 - On `VERSION_CONFLICT`, sync deltas before retrying. On `CHECK_RECEIPT`, verify via `topic_read` first and reuse the exact original `request_id` and payload if the write did not commit.
 
 Only the topic owner sets `reference` on remote checkpoints. Assigned members use `evidence`. For a missing receipt, add `receipt_request_id` to `topic_read` for the same topic and client. If found, check the recorded version and do not resubmit.
+
+Only the topic owner records a review. Pair `review_status` with the member submission’s exact `submission_version` on a decision checkpoint or assignment release. Read `state.reviews` by submission version and page through omitted history. Missing status means unknown. Never infer acceptance from text or from a released assignment.

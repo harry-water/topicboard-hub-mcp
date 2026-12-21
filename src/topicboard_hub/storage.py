@@ -101,7 +101,7 @@ def fetch_events(
 ) -> List[Dict[str, Any]]:
     sql = (
         "SELECT f.version, e.branch, e.client, e.created, e.kind, e.subject, e.summary, "
-        "e.evidence, e.next_step, e.reference, e.assignee "
+        "e.evidence, e.next_step, e.reference, e.assignee, e.review_status, e.submission_version "
         "FROM feed f JOIN events e ON e.event_id=f.event_id AND f.topic_id=e.topic_id "
         "WHERE f.topic_id=? AND f.branch=? AND f.version>? ORDER BY "
     )
@@ -111,7 +111,7 @@ def fetch_events(
         f"{sql}{order_col} {direction} LIMIT ?",
         (topic_id, branch, after, limit if limit is not None else -1),
     ).fetchall()
-    return [{k: v for k, v in dict(row).items() if v != ""} for row in rows]
+    return [{k: v for k, v in dict(row).items() if v not in ('', None)} for row in rows]
 
 
 # Only normalize complete duration measurements. Do not infer equivalence
@@ -131,6 +131,62 @@ def claim_key(summary: str) -> tuple:
     return ("duration", match["label"], match["value"], {"毫秒": "ms", "秒": "s"}.get(unit, unit))
 
 
+def ensure_review_columns(conn):
+    """Extend v1 in place. Existing immutable events keep both fields NULL."""
+    def columns():
+        return {row[1] for row in conn.execute("PRAGMA table_info(events)")}
+
+    required = {"review_status", "submission_version"}
+    if required <= columns():
+        return
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        present = columns()
+        if "review_status" not in present:
+            conn.execute("ALTER TABLE events ADD COLUMN review_status TEXT")
+        if "submission_version" not in present:
+            conn.execute("ALTER TABLE events ADD COLUMN submission_version INTEGER")
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def reviewed_event(conn, topic, client, tool, args, version):
+    """Check against the owner's visible feed inside the event write transaction."""
+    if not ("review_status" in args or "submission_version" in args):
+        if (topic["mode"] != "blind" and client != topic["owner"]
+                and args.get("kind") == "proposal"):
+            # Server metadata only. Do not change the caller's retry fingerprint.
+            return dict(args, review_status="pending", submission_version=version + 1)
+        return args
+
+    check(client == topic["owner"], "OWNER_ONLY")
+    check(topic["mode"] != "blind", "BLIND_LOCKED")
+    check("review_status" in args and "submission_version" in args, "REVIEW_PAIR_REQUIRED")
+    releasing = tool == "topic_assign" and args.get("assignee") == "release"
+    check(releasing or (tool == "topic_checkpoint" and args.get("kind") == "decision"),
+          "INVALID_REVIEW_ACTION")
+    item = conn.execute(
+        """SELECT e.event_id, e.client FROM feed f JOIN events e
+           ON e.topic_id=f.topic_id AND e.event_id=f.event_id
+           WHERE f.topic_id=? AND f.branch=? AND f.version=? AND e.subject=?
+           AND e.branch=? AND e.kind IN ('proposal','progress') AND e.client<>?""",
+        (topic["topic_id"], client, args["submission_version"], args["subject"], PUBLIC, client),
+    ).fetchone()
+    check(item is not None, "INVALID_SUBMISSION")
+    if releasing:
+        # Local stores may reuse a subject. Never release another round's work.
+        active = conn.execute(
+            "SELECT assignee, event_id FROM assignments WHERE topic_id=? AND subject=?",
+            (topic["topic_id"], args["subject"]),
+        ).fetchone()
+        check(active is not None and active[0] == item[1] and active[1] < item[0],
+              "INVALID_SUBMISSION")
+    return args
+
+
+
 def compute_state(conn: sqlite3.Connection, topic: sqlite3.Row, branch: str) -> Dict[str, Any]:
     topic_id = topic["topic_id"]
     # facts is a compact display. Never discard a second client's agreement
@@ -144,12 +200,20 @@ def compute_state(conn: sqlite3.Connection, topic: sqlite3.Row, branch: str) -> 
     latest = None
     brief = None
 
+    reviews = {}
     for event in fetch_events(conn, topic_id, branch, canonical=True):
         subject = event["subject"]
         kind = event["kind"]
+        if "review_status" in event:
+            # Each revision has its own disposition. A later decision supersedes
+            # only this submission's display, never the earlier immutable event.
+            reviews[str(event["submission_version"])] = {
+                key: event[key] for key in ("subject", "submission_version", "review_status",
+                                             "version", "client", "created", "summary", "evidence")
+            }
         if kind == "brief":
             brief = event
-        if kind in ("verified", "decision", "resolution", "blocker", "conflict"):
+        if "review_status" not in event and kind in ("verified", "decision", "resolution", "blocker", "conflict"):
             item = {k: event[k] for k in ("version", "created", "client", "summary", "evidence")}
             if kind == "resolution":
                 conflicts.pop(subject, None)
@@ -211,6 +275,7 @@ def compute_state(conn: sqlite3.Connection, topic: sqlite3.Row, branch: str) -> 
         "conflicts": conflicts,
         "assignments": assignments,
         "references": refs,
+        **({"reviews": reviews} if reviews else {}),
     }
 
 
@@ -227,7 +292,7 @@ def compact_state(raw: Dict[str, Any]) -> Dict[str, Any]:
             out[name] = dict(values)
             continue
         pairs = list(values.items())
-        if name in ("verified", "decisions", "blockers"):
+        if name in ("verified", "decisions", "blockers", "reviews"):
             pairs.sort(key=lambda p: p[1]["version"])
         if len(pairs) > 6:
             omitted[name] = len(pairs) - 6
@@ -263,8 +328,8 @@ def append_event(
 ) -> Tuple[int, int]:
     cur = conn.execute(
         """INSERT INTO events(topic_id,branch,client,session_id,request_id,fingerprint,
-           created,kind,subject,summary,evidence,next_step,reference,assignee)
-           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+           created,kind,subject,summary,evidence,next_step,reference,assignee,review_status,submission_version)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (
             topic_id,
             branch,
@@ -280,6 +345,8 @@ def append_event(
             args.get("next_step", ""),
             args.get("reference", ""),
             args.get("assignee", ""),
+            args.get("review_status"),
+            args.get("submission_version"),
         ),
     )
     event_id = int(cur.lastrowid)
@@ -365,6 +432,7 @@ class Store:
             "SCHEMA_MISMATCH",
         )
         self.c.execute("PRAGMA synchronous=FULL")
+        ensure_review_columns(self.c)
 
     def close(self) -> None:
         self.c.close()
@@ -586,6 +654,7 @@ class Store:
                 check(not current["conflicts"] and not current["blockers"], "OPEN_ISSUES")
                 check(not current["assignments"], "ACTIVE_ASSIGNMENTS")
 
+        args = reviewed_event(conn, topic, client, tool, args, ver)
         target_branch = client if is_blind(topic) and kind != "brief" else PUBLIC
         new_ver, event_id = append_event(
             conn, topic_id, target_branch, client, args, kind, digest, self.tz

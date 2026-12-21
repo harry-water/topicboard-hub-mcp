@@ -7,3 +7,5 @@ For multi-machine topics on TopicBoard Hub (`hub-*`):
 - On `VERSION_CONFLICT`, pull deltas first and retry with a fresh `request_id`. On `CHECK_RECEIPT`, read state first and only retry with the **identical `request_id` and payload** if missing. On `HUB_UNAVAILABLE`, stop and report rather than falling back to a local copy.
 
 Only the topic owner sets `reference` on remote checkpoints. Assigned members use `evidence`. For a missing receipt, add `receipt_request_id` to `topic_read` for the same topic and client. If found, check the recorded version and do not resubmit.
+
+Only the topic owner records a review. Pair `review_status` with the member submission’s exact `submission_version` on a decision checkpoint or assignment release. Read `state.reviews` by submission version and page through omitted history. Missing status means unknown. Never infer acceptance from text or from a released assignment.

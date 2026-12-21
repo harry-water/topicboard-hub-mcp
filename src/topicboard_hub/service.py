@@ -102,7 +102,7 @@ class HubStore(Store):
                     (tid, sub),
                 ).fetchone()
                 check(assigned is not None and assigned[0] == client, "NOT_ASSIGNED")
-            elif conn.execute(
+            elif "review_status" not in args and conn.execute(
                 "SELECT 1 FROM assignments WHERE topic_id=? AND subject=? AND assignee<>?",
                 (tid, sub, client),
             ).fetchone():
@@ -295,7 +295,7 @@ class HubStore(Store):
                     (tid, sub),
                 ).fetchone()
                 check(assigned is not None and assigned[0] == client, "NOT_ASSIGNED")
-            elif self.c.execute(
+            elif "review_status" not in args and self.c.execute(
                 "SELECT 1 FROM assignments WHERE topic_id=? AND subject=? AND assignee<>?",
                 (tid, sub, client),
             ).fetchone():

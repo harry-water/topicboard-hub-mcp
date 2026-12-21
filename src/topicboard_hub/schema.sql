@@ -37,6 +37,8 @@ CREATE TABLE IF NOT EXISTS events(
  next_step TEXT NOT NULL,
  reference TEXT NOT NULL,
  assignee TEXT NOT NULL DEFAULT '',
+ review_status TEXT,
+ submission_version INTEGER,
  UNIQUE(topic_id, client, request_id),
  UNIQUE(topic_id, event_id),
  FOREIGN KEY(topic_id, branch) REFERENCES branches(topic_id, branch)

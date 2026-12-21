@@ -187,6 +187,15 @@ _EXTRA = {
 }
 _SUBJECT = ident("Stable key shared by events referring to the same fact, blocker, or task")
 
+_REVIEW = {
+    "review_status": {
+        "type": "string",
+        "enum": ["pending", "received", "accepted", "partially_accepted", "rejected"],
+        "description": "Owner only. Pair with submission_version on decision or release. Explain scope in summary.",
+    },
+    "submission_version": dict(num(1), description="Exact version of the member proposal or progress on this subject."),
+}
+
 BASE_TOOLS: List[Dict[str, Any]] = [
     spec(
         "list",
@@ -196,7 +205,7 @@ BASE_TOOLS: List[Dict[str, Any]] = [
     ),
     spec(
         "read",
-        "Read visible topic state and recent events. Pass since_version or use_cursor for delta paging via next_since_version.",
+        "Read visible state, state.reviews by submission version, and recent events. Missing status is unknown. Pass since_version or use_cursor for delta paging via next_since_version.",
         {
             **_KEY, "since_version": num(), "use_cursor": {"type": "boolean"}, "limit": num(1, 20),
             "receipt_request_id": ident("Optional. Check the committed version of your own request on this topic."),
@@ -205,22 +214,24 @@ BASE_TOOLS: List[Dict[str, Any]] = [
     ),
     spec(
         "checkpoint",
-        "Record an evidence-backed checkpoint. On remote topics only the topic owner can set reference. Assigned members use evidence and submit proposal/progress/blocker. Read latest version first.",
+        "Record an evidence-backed checkpoint. On remote topics only the topic owner can set reference. Assigned members use evidence and submit proposal/progress/blocker. Owner: use kind=decision with review_status and submission_version to record a review without releasing. Read latest version first.",
         {
             **_COMMON,
             "subject": _SUBJECT,
             "kind": {"type": "string", "enum": list(KINDS)},
+            **_REVIEW,
             **_EXTRA,
         },
         [*_COMMON, "subject", "kind", "next_step"],
     ),
     spec(
         "assign",
-        "Owner-only: record or release a task assignment (pass assignee='release' to clear). Use a fresh subject ID for a new assignment round after release. Does not dispatch or invoke other agents.",
+        "Owner-only: record or release a task assignment (assignee='release', optionally with review_status and submission_version). Release alone does not imply acceptance. Use a fresh subject ID for a new assignment round after release. Does not dispatch or invoke other agents.",
         {
             **_COMMON,
             "subject": _SUBJECT,
             "assignee": ident("Member client name to assign, or 'release' to clear"),
+            **_REVIEW,
             **_EXTRA,
         },
         [*_COMMON, "subject", "assignee"],

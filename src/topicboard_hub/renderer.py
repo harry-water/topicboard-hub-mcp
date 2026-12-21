@@ -150,6 +150,15 @@ def save_managed(folder: Path, name: str, text: str) -> None:
             os.unlink(tmp_path)
 
 
+def review_line(event: Dict[str, Any], lang: str) -> str:
+    status = event["review_status"]
+    if lang == "zh":
+        label = {"pending": "待处理", "received": "已查收", "accepted": "已采纳",
+                 "partially_accepted": "部分采纳", "rejected": "未采纳"}[status]
+        return f"回稿 v{event['submission_version']} · {label}"
+    return f"Submission v{event['submission_version']} · {status.replace('_', ' ')}"
+
+
 def render_state_doc(
     topic: sqlite3.Row,
     digest: Dict[str, Any],
@@ -180,6 +189,11 @@ def render_state_doc(
         t["owner_line"].format(owner=topic["owner"], members=members_str),
     ]
     rows.extend(f"- {clean(k)} → `{v}`" for k, v in digest["assignments"].items())
+    if digest.get("reviews"):
+        rows.extend(["", "## 回稿处理" if lang == "zh" else "## Submission reviews"])
+        for review in digest["reviews"].values():
+            rows.append(f"- {clean(review['subject'])} · {review_line(review, lang)}"
+                        f" · v{review['version']} · {clean(review['client'])}")
     if digest.get("brief"):
         brief = digest["brief"]
         rows += ["", t["h_brief"], clean(brief["summary"]), clean(brief["evidence"])]
@@ -234,6 +248,8 @@ def render_log_doc(topic: sqlite3.Row, history: List[Dict[str, Any]], lang: str 
             f"- {clean(event['subject'])} — {clean(event['summary'])}",
             f"- {t['lbl_evidence']}: {clean(event['evidence'])}",
         ]
+        if "review_status" in event:
+            rows.append("- " + review_line(event, lang))
         if "assignee" in event:
             rows.append(f"- {t['lbl_assignee']}: `{clean(event['assignee'])}`")
         if "next_step" in event:

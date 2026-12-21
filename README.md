@@ -221,6 +221,20 @@ Copy the multi-machine guardrail template for each connected client from [`rules
 
 ## Key Operational Capabilities
 
+### Reviewing a submission
+
+Read the topic first. A new member proposal starts as `pending`. Only the topic owner may record a review. Include both fields in the existing call, together with the usual subject, version, request ID and evidence.
+
+- Set `submission_version` to the event version of a member proposal or progress update on this subject. Use the current topic head for `base_version`.
+- Set `review_status` to `pending`, `received`, `accepted`, `partially_accepted` or `rejected`. Explain the scope in `summary`, especially for partial acceptance.
+- Use `topic_checkpoint` with `kind=decision` to keep the assignment in place or revise a review while the topic is open. To review and release together, pass the same pair to `topic_assign` with `assignee=release`. Reviews do not verify work or close topics. Blind topics do not accept reviews.
+
+For example, to acknowledge submission v3 when the topic is at v5, add `"kind":"decision", "submission_version":3, "review_status":"received"` to the owner's checkpoint at `base_version=5`. To accept it later, keep target 3 and use a fresh request ID and the latest head.
+
+Read `state.reviews["3"]` for the latest decision about that submission, including its author, timestamp and evidence. Older decisions stay in the event log. When the compact summary omits older entries, page through the visible history. A missing field is unknown. Never infer acceptance from prose, release, closure or a write receipt.
+
+Before upgrading, save a verified backup. Upgrade the Hub first, then clients. Opening a v1 store adds two nullable event columns in a transaction. Existing records, revisions and request fingerprints are unchanged. Old clients can keep submitting the original payloads. A legacy release alone records no disposition. Old software cannot display the new fields.
+
 ### Handoffs and receipts
 
 - Only the topic owner sets `reference` on remote topics. Assigned members put evidence IDs in `evidence`.

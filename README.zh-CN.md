@@ -219,6 +219,19 @@ topicboard-hub snippet \
 
 ## 核心治理与运维能力
 
+### 查收与采纳
+
+成员提交新提案时，系统记为 `pending`（待处理）。仅主题负责人能记录处理结果。在原有调用中同时填写以下两个字段，保留原来的分工编号、请求号、版本和依据。
+
+- `submission_version` 填本分工下成员所交 `proposal` 或 `progress` 的事件版本。`base_version` 仍填当前项目版本。
+- `review_status` 可选 `pending`（待处理）、`received`（已查收）、`accepted`（已采纳）、`partially_accepted`（部分采纳）、`rejected`（未采纳）。部分采纳时在 `summary` 说明范围。
+
+例如，项目已到 v5，要查收 v3 的稿件，就在原有 `topic_checkpoint` 中填写 `kind=decision`、`base_version=5`、`submission_version=3` 和 `review_status=received`。分工继续有效。之后采纳这份稿件，仍指向 v3，使用新的请求号和最新项目版本。如果同时解除分工，可在 `topic_assign` 的 `assignee=release` 操作中一并填写这两个字段。
+
+普通读取的 `state.reviews["3"]` 显示该稿件的最新状态、记录人、时间和依据。修改结果会追加事件，保留原记录。若摘要有折叠，按版本翻页查阅原始事件。查收、采纳、核验、解除分工和结案相互独立。盲测主题禁止写入处理状态。
+
+升级前先验证备份，先升级服务端，再升级客户端。首次打开旧版数据库时，程序在同一事务中为事件增加两个可空字段。旧事件、版本和请求指纹保持不变，旧客户端仍可提交原有参数。历史缺项按未知处理，不能从文字、解除分工、写入回执或结案推定采纳。旧程序不显示新字段。
+
 ### 交接与回执
 
 - 跨机主题仅负责人填写 `reference`。普通成员用 `evidence` 记录证据编号，在本人分工下提交进度、建议或阻塞。

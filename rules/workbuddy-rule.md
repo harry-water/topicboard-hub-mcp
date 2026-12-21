@@ -8,3 +8,5 @@ When working on a TopicBoard Hub topic (`hub-*`):
 - On `CHECK_RECEIPT`, read state first and only retry with the exact same `request_id` and payload if absent.
 
 Only the topic owner sets `reference` on remote checkpoints. Assigned members use `evidence`. For a missing receipt, add `receipt_request_id` to `topic_read` for the same topic and client. If found, check the recorded version and do not resubmit.
+
+Only the topic owner records a review. Pair `review_status` with the member submission’s exact `submission_version` on a decision checkpoint or assignment release. Read `state.reviews` by submission version and page through omitted history. Missing status means unknown. Never infer acceptance from text or from a released assignment.

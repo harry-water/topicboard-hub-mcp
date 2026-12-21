@@ -1,6 +1,7 @@
 """Regression tests for handoffs across local and remote topic stores."""
 import io
 import os
+import sqlite3
 from pathlib import Path
 import sys
 import tempfile
@@ -34,6 +35,122 @@ class Handoffs(unittest.TestCase):
             goal="Review", scope="Example", template="project", mode="parallel",
             summary="Start", reference="doc", evidence="run-1", next_step="Check"))
         self.assertTrue(out["ok"], out)
+
+    def test_reviews_are_per_submission_and_explicit(self):
+        tid = self.key["topic_id"]
+        assign = change(tid, 1, subject="draft", assignee="worker")
+        self.assertTrue(self.cx.call("topic_assign", assign)["ok"])
+        post = change(tid, 2, "Already accepted", subject="draft", kind="proposal", next_step="Check")
+        self.assertTrue(self.worker.call("topic_checkpoint", post)["ok"])
+        self.assertTrue(self.worker.call("topic_checkpoint", post)["replayed"])
+        state = self.cx.call("topic_read", self.key)["state"]
+        self.assertEqual(state["reviews"]["3"]["review_status"], "pending")
+
+        receipt = change(tid, 3, subject="draft", kind="decision", next_step="Check",
+                         submission_version=3, review_status="received")
+        self.assertTrue(self.cx.call("topic_checkpoint", receipt)["ok"])
+        state = self.worker.call("topic_read", self.key)["state"]
+        self.assertEqual(state["reviews"]["3"]["review_status"], "received")
+        self.assertEqual(state["assignments"], {"draft": "worker"})
+        self.assertFalse(state["verified"])
+        self.assertFalse(state["decisions"])
+        second = dict(post, request_id="new-draft", base_version=4)
+        self.assertTrue(self.worker.call("topic_checkpoint", second)["ok"])
+        partial = dict(receipt, base_version=5, request_id="partial",
+                       review_status="partially_accepted", summary="Use section one")
+        self.assertTrue(self.cx.call("topic_checkpoint", partial)["ok"])
+        reviews = self.cx.call("topic_read", self.key)["state"]["reviews"]
+        self.assertEqual(reviews["3"]["review_status"], "partially_accepted")
+        self.assertEqual(reviews["5"]["review_status"], "pending")
+
+        release = change(tid, 6, "模拟短稿", subject="draft", assignee="release",
+                         submission_version=5, review_status="accepted")
+        self.assertTrue(self.cx.call("topic_assign", release)["ok"])
+        self.assertTrue(self.cx.call("topic_assign", release)["replayed"])
+        conflict = self.cx.call("topic_assign", dict(release, review_status="rejected"))
+        self.assertEqual(conflict["error"], "REQUEST_REUSED")
+        update = dict(receipt, request_id="correct", base_version=7, review_status="rejected")
+        self.assertTrue(self.cx.call("topic_checkpoint", update)["ok"])
+        self.assertTrue(self.cx.call("topic_close", change(tid, 8))["ok"])
+        info = self.worker.call("topic_read", dict(self.key, limit=20))
+        self.assertTrue(info["topic"]["closed"])
+        self.assertEqual(info["state"]["assignments"], {})
+        self.assertEqual(info["state"]["reviews"]["3"]["review_status"], "rejected")
+        reviewed = info["state"]["reviews"]["5"]
+        self.assertEqual((reviewed["review_status"], reviewed["client"], reviewed["version"]),
+                         ("accepted", "codex", 7))
+        self.assertIn("created", reviewed)
+        self.assertIn("Submission v5", cli._format_topic_markdown(info, info["events"]))
+        delta = self.worker.call("topic_read", dict(self.key, since_version=6))
+        self.assertEqual(delta["events"][0]["review_status"], "accepted")
+        self.assertNotIn("state", delta)
+        self.assertTrue(self.cx.call("topic_assign", release)["replayed"])
+        late = self.cx.call("topic_checkpoint", dict(receipt, request_id="late", base_version=9))
+        self.assertEqual(late["error"], "CLOSED")
+        saved = backup.run_offhost_backup(self.cx, self.server.tmp / "review-backup")
+        self.assertEqual(saved["verified"][tid]["version"], 9)
+
+    def test_invalid_reviews_are_atomic_and_legacy_release_is_neutral(self):
+        tid = self.key["topic_id"]
+        assign = change(tid, 1, subject="job", assignee="worker")
+        self.assertTrue(self.cx.call("topic_assign", assign)["ok"])
+        post = change(tid, 2, subject="job", kind="progress", next_step="Check")
+        self.assertTrue(self.worker.call("topic_checkpoint", post)["ok"])
+        review = change(tid, 3, subject="job", kind="decision", next_step="Check",
+                        review_status="accepted", submission_version=3)
+        self.assertFalse(self.worker.call("topic_checkpoint", review)["ok"])
+        for fields in ({"subject": "other"}, {"submission_version": 1},
+                       {"submission_version": 2}, {"submission_version": 4},
+                       {"kind": "verified"}, {"base_version": 2}):
+            with self.subTest(fields=fields):
+                self.assertFalse(self.cx.call("topic_checkpoint", dict(review, **fields))["ok"])
+        release = change(tid, 3, "已采纳模拟短稿", subject="job", assignee="release")
+        for fields in ({"review_status": "received"}, {"submission_version": 3},
+                       {"review_status": "accepted", "submission_version": 1}):
+            self.assertFalse(self.cx.call("topic_assign", dict(release, **fields))["ok"])
+        self.assertEqual(self.cx.call("topic_read", self.key)["state"]["assignments"], {"job": "worker"})
+        self.assertTrue(self.cx.call("topic_assign", release)["ok"])
+        info = self.worker.call("topic_read", self.key)
+        self.assertNotIn("reviews", info["state"])
+        self.assertNotIn("review_status", info["events"][-1])
+        self.assertEqual(info["events"][-1]["summary"], release["summary"])
+        self.assertEqual(info["version"], 4)
+
+
+    def test_legacy_database_keeps_history_and_receipts(self):
+        # Make a populated v1 fixture without optional review columns.
+        root = self.server.tmp / "legacy"
+        views = self.server.tmp / "legacy-views"
+        root.mkdir(mode=0o700)
+        schema = Path(fixtures.__file__).resolve().parents[1] / "src/topicboard_hub/schema.sql"
+        sql = schema.read_text(encoding="utf-8")
+        sql = sql.replace(" review_status TEXT,\n submission_version INTEGER,\n", "")
+        legacy = sqlite3.connect(str(root / "topics.sqlite3"))
+        try:
+            legacy.executescript(sql)
+            self.assertNotIn("review_status", [r[1] for r in legacy.execute("PRAGMA table_info(events)")])
+            legacy.execute("""INSERT INTO topics(topic_id,title,goal,scope,template,mode,visibility,owner,version)
+                              VALUES('legacy','Review','History','Example','project','parallel','shared','codex',1)""")
+            legacy.executemany("INSERT INTO branches VALUES('legacy',?,1)", [("@",), ("codex",), ("worker",)])
+            legacy.execute("""INSERT INTO events VALUES(1,'legacy','@','codex','old','r1','old-digest',
+                            '2026-01-01','created','topic','已采纳模拟稿','source','check','','')""")
+            legacy.executemany("INSERT INTO feed VALUES('legacy',?,1,1)", [("@",), ("codex",), ("worker",)])
+            legacy.commit()
+        finally:
+            legacy.close()
+        os.chmod(root / "topics.sqlite3", 0o600)
+        for _ in range(2):
+            store = Store(root, views)
+            try:
+                info = store.call("codex", "topic_read", dict(
+                    topic_id="legacy", session_id="check", receipt_request_id="r1"))
+                self.assertEqual(info["receipt"], {"found": True, "version": 1})
+                self.assertEqual(info["events"][0]["summary"], "已采纳模拟稿")
+                self.assertNotIn("review_status", info["events"][0])
+                self.assertNotIn("reviews", info["state"])
+                self.assertEqual(info["version"], 1)
+            finally:
+                store.close()
 
     def test_counterevidence_requires_new_resolution(self):
         local = Store(self.server.tmp / "data", self.server.tmp / "views", initialize=True)
